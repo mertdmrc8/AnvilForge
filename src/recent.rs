@@ -40,6 +40,7 @@ pub fn collect_recent_files(settings: &ForgeSettings) -> Vec<RecentFileEntry> {
     collect_recent_files_from_all(&grid_recent, &write_settings, Some(&press_settings), settings)
 }
 
+#[allow(dead_code)]
 pub fn collect_recent_files_from_sources(
     grid_recent_path: &Path,
     write_settings_path: &Path,

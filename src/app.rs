@@ -403,6 +403,20 @@ impl AnvilForgeApp {
     }
 
     pub fn open_file_routed(&mut self, ctx: &egui::Context, path: &Path) {
+        if path.is_dir() {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("klasör");
+            self.status_banner = Some((
+                format!(
+                    "Klasör doğrudan açılamaz: {} (Lütfen bir belge, tablo veya PDF dosyası bırakın).",
+                    name
+                ),
+                true,
+            ));
+            return;
+        }
         let Some(target_app) = route_file_to_app(path) else {
             let name = path
                 .file_name()
@@ -777,6 +791,7 @@ impl AnvilForgeApp {
     pub fn render_frame(&mut self, ctx: &egui::Context) {
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         win_chrome::ensure_window_icon_applied();
+        win_chrome::ensure_safe_file_drop_registered(ctx);
         let (tb_bg, tb_txt, tb_brd, tb_dark) = self.settings.theme.window_titlebar_colors();
         win_chrome::sync_window_frame(tb_bg, tb_txt, tb_brd, tb_dark);
 
@@ -799,15 +814,30 @@ impl AnvilForgeApp {
             self.last_ram_poll = Instant::now();
         }
 
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
+        // Güvenli Win32 `WM_DROPFILES` kuyruğu + testlerdeki `raw.dropped_files` (en fazla 5 dosya/bırakma)
+        let mut dropped = win_chrome::take_dropped_files();
+        let raw_dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
                 .iter()
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
-        for p in dropped {
-            self.open_file_routed(ctx, &p);
+        dropped.extend(raw_dropped);
+        if !dropped.is_empty() {
+            let total_dropped = dropped.len();
+            for p in dropped.into_iter().take(5) {
+                self.open_file_routed(ctx, &p);
+            }
+            if total_dropped > 5 {
+                self.status_banner = Some((
+                    format!(
+                        "{} dosya bırakıldı; güvenlik için ilk 5 dosya açıldı.",
+                        total_dropped
+                    ),
+                    false,
+                ));
+            }
         }
 
         let pal = self.palette();

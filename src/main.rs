@@ -41,7 +41,9 @@ fn main() -> eframe::Result<()> {
         .with_decorations(false)
         .with_inner_size([1140.0, 740.0])
         .with_min_inner_size([640.0, 480.0])
-        .with_drag_and_drop(true);
+        // `winit 0.30` OLE `IDropTarget::QueryInterface` çökmesini önlemek için
+        // güvenli Win32 `WM_DROPFILES` alt-sınıflaması (`win_chrome`) kullanılır.
+        .with_drag_and_drop(false);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }
