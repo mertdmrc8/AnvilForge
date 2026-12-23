@@ -9,7 +9,8 @@ use crate::catalog::{
     validate_external_url, AppId,
 };
 use crate::recent::{
-    collect_recent_files_from_sources, filter_recent_entries, RecentFileEntry, RecentFilter,
+    collect_recent_files_from_sources, filter_recent_entries, remove_recent_from_sources,
+    RecentFileEntry, RecentFilter,
 };
 use crate::settings::{patch_theme_in_json_file, ForgeSettings};
 use crate::theme::{ForgePalette, ThemeMode};
@@ -241,6 +242,24 @@ fn test_recent_files_aggregation_turkish_dedup_pinning_and_filtering() {
     assert_eq!(filter_recent_entries(&collected, RecentFilter::All, "istanbul").len(), 1);
     assert_eq!(filter_recent_entries(&collected, RecentFilter::All, "IŞIK").len(), 1);
     assert_eq!(filter_recent_entries(&collected, RecentFilter::All, "yok").len(), 0);
+
+    // Listeden kaldırma (hide_recent + remove_recent_from_sources): diskteki dosyaya DOKUNMAZ,
+    // diğer ayarları korur, sabitlemeyi kaldırır ve listeden tamamen düşürür!
+    settings.hide_recent(&f2);
+    remove_recent_from_sources(&grid_recent, &write_settings, std::slice::from_ref(&f2));
+    assert!(f2.exists(), "Listeden kaldırma diskteki asıl dosyayı ASLA silmemeli!");
+    assert!(!settings.is_pinned(&f2), "Kaldırılan dosya sabitlenenlerden de düşmeli!");
+    let after_remove = collect_recent_files_from_sources(&grid_recent, &write_settings, &settings);
+    assert_eq!(after_remove.len(), 1);
+    assert_eq!(after_remove[0].file_name, "İstanbul_Bütçe_2026.xlsx");
+    let write_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&write_settings).unwrap()).unwrap();
+    assert_eq!(write_json["theme"], "Dark", "AnvilWrite teması korunmalı!");
+    assert_eq!(write_json["recent_files"].as_array().unwrap().len(), 0);
+
+    // Tekrar açıldığında unhide_recent çalışmalı
+    settings.unhide_recent(&f2);
+    assert!(!settings.is_hidden_recent(&f2));
 }
 
 #[test]
@@ -306,6 +325,36 @@ fn test_responsive_ui_all_tabs_themes_command_palette_and_zero_overlap() {
 
                 if width < 760.0 {
                     assert_eq!(app.last_sidebar_width, 56.0);
+                }
+
+                // Bildirim şeridi (status_banner) ASLA tüm ekran yüksekliğini kaplamamalı!
+                let banner_r = app
+                    .last_banner_rect
+                    .expect("status_banner aktifken last_banner_rect ölçülmeli!");
+                assert!(
+                    (24.0..=92.0).contains(&banner_r.height()),
+                    "Bildirim şeridi yüksekliği bozuldu! width={}, tab={:?}, h={}",
+                    width,
+                    tab,
+                    banner_r.height()
+                );
+                let scroll_r = app
+                    .last_scroll_rect
+                    .expect("Ana içerik ScrollArea görünür olmalı!");
+                assert!(
+                    scroll_r.height() >= 380.0,
+                    "Ana içerik alanı sıkıştı/görünmez oldu! width={}, tab={:?}, scroll_h={}",
+                    width,
+                    tab,
+                    scroll_r.height()
+                );
+                if tab == NavTab::Home {
+                    assert!(
+                        !app.last_card_rects.is_empty() && app.last_card_rects[0].min.y < 360.0,
+                        "Ana Sayfa uygulama kartları ekranın aşağısına itildi! width={}, first_card={:?}",
+                        width,
+                        app.last_card_rects.first()
+                    );
                 }
 
                 for (i, r) in app.last_card_rects.iter().enumerate() {

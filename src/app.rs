@@ -21,7 +21,10 @@ use crate::catalog::{
     open_folder, reveal_in_explorer, route_file_to_app, AppEntry, AppId,
 };
 use crate::icons::{paint_icon, Icon};
-use crate::recent::{collect_recent_files, filter_recent_entries, RecentFileEntry, RecentFilter};
+use crate::recent::{
+    collect_recent_files, filter_recent_entries, remove_recent_from_app_files, RecentFileEntry,
+    RecentFilter,
+};
 use crate::settings::{sync_theme_to_installed_apps, ForgeSettings};
 use crate::theme::{
     apply_forge_theme, bold_font, fluent_primary_btn_colored, fluent_secondary_btn, paint_badge,
@@ -107,6 +110,10 @@ pub struct AnvilForgeApp {
     pub last_card_rects: Vec<Rect>,
     #[allow(dead_code)]
     pub last_recent_row_rects: Vec<Rect>,
+    #[allow(dead_code)]
+    pub last_banner_rect: Option<Rect>,
+    #[allow(dead_code)]
+    pub last_scroll_rect: Option<Rect>,
 }
 
 impl AnvilForgeApp {
@@ -146,6 +153,8 @@ impl AnvilForgeApp {
             last_sidebar_width: 200.0,
             last_card_rects: Vec::new(),
             last_recent_row_rects: Vec::new(),
+            last_banner_rect: None,
+            last_scroll_rect: None,
         };
         app.refresh_local_state();
         if !cfg!(test) && app.settings.auto_check_updates {
@@ -299,6 +308,7 @@ impl AnvilForgeApp {
             ));
             return;
         };
+        self.settings.unhide_recent(path);
         self.launch_app_by_id(ctx, target_app, Some(path));
     }
 
@@ -597,6 +607,8 @@ impl AnvilForgeApp {
         self.handle_shortcuts(ctx);
         self.last_card_rects.clear();
         self.last_recent_row_rects.clear();
+        self.last_banner_rect = None;
+        self.last_scroll_rect = None;
 
         if self.last_ram_poll.elapsed().as_secs() >= 2 {
             self.ram_mb = read_rss_mb();
@@ -652,7 +664,7 @@ impl AnvilForgeApp {
                     ui.add_space(10.0);
                 }
 
-                egui::ScrollArea::vertical()
+                let scroll_out = egui::ScrollArea::vertical()
                     .id_salt(("anvilforge_main_scroll", self.active_tab))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -666,6 +678,7 @@ impl AnvilForgeApp {
                             NavTab::Settings => self.draw_settings_view(ui, ctx, &pal),
                         }
                     });
+                self.last_scroll_rect = Some(scroll_out.inner_rect);
             });
 
         // 4. Hızlı Komut Paleti (`Ctrl+K`)
@@ -1015,36 +1028,36 @@ impl AnvilForgeApp {
                             self.settings.theme.short_label_tr()
                         ));
                     } else {
-                        Frame::new()
-                            .fill(pal.card_bg)
-                            .stroke(Stroke::new(1.0_f32, pal.border))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    let (dot_r, _) =
-                                        ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                                    ui.painter()
-                                        .circle_filled(dot_r.center(), 3.2, pal.grid_green_bright);
-                                    ui.label(
-                                        egui::RichText::new(format!("RAM: {:.0} MB", self.ram_mb))
-                                            .font(bold_font(11.0))
-                                            .color(pal.text_primary),
-                                    );
-                                });
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(format!(
-                                            "Tema: {}",
-                                            self.settings.theme.short_label_tr()
-                                        ))
-                                        .font(regular_font(10.5))
-                                        .color(pal.text_muted),
-                                    )
-                                    .truncate(),
-                                );
-                            });
+                        let w = ui.available_width();
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 50.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(r, CornerRadius::same(8), pal.card_bg);
+                        ui.painter().rect_stroke(
+                            r,
+                            CornerRadius::same(8),
+                            Stroke::new(1.0_f32, pal.border),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().circle_filled(
+                            Pos2::new(r.min.x + 14.0, r.min.y + 17.0),
+                            3.5,
+                            pal.grid_green_bright,
+                        );
+                        let clip = ui.painter().with_clip_rect(r.shrink2(Vec2::new(8.0, 2.0)));
+                        clip.text(
+                            Pos2::new(r.min.x + 23.0, r.min.y + 17.0),
+                            Align2::LEFT_CENTER,
+                            format!("RAM: {:.0} MB", self.ram_mb),
+                            bold_font(11.0),
+                            pal.text_primary,
+                        );
+                        clip.text(
+                            Pos2::new(r.min.x + 11.0, r.min.y + 35.0),
+                            Align2::LEFT_CENTER,
+                            format!("Tema: {}", self.settings.theme.short_label_tr()),
+                            regular_font(10.5),
+                            pal.text_muted,
+                        );
                     }
                 });
             });
@@ -1077,7 +1090,7 @@ impl AnvilForgeApp {
             )
         };
         let mut close_clicked = false;
-        Frame::new()
+        let frame_resp = Frame::new()
             .fill(bg)
             .stroke(Stroke::new(1.0_f32, border))
             .corner_radius(CornerRadius::same(8))
@@ -1085,8 +1098,24 @@ impl AnvilForgeApp {
             .show(ui, |ui| {
                 let inner_w = ui.available_width().max(180.0);
                 ui.set_width(inner_w);
-                // Önce sağdaki × düğmesini ayır ki uzun metin asla × üzerine binmesin!
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // horizontal_top: dikeyde asla tüm pencereye genişlemez; sabit metin genişliği + sağda ×
+                let text_w = (inner_w - 30.0).max(120.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, 0.0),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_min_width(text_w);
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(msg).font(regular_font(11.5)).color(fg),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
                     let close_btn = ui.add(
                         egui::Button::new(
                             egui::RichText::new("×").font(bold_font(13.0)).color(fg),
@@ -1101,16 +1130,9 @@ impl AnvilForgeApp {
                     if close_btn.clicked() {
                         close_clicked = true;
                     }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(msg).font(regular_font(11.5)).color(fg),
-                            )
-                            .wrap(),
-                        );
-                    });
                 });
             });
+        self.last_banner_rect = Some(frame_resp.response.rect);
         if close_clicked {
             self.status_banner = None;
         }
@@ -1393,7 +1415,11 @@ impl AnvilForgeApp {
             Pos2::new(inner.min.x, header_rect.max.y + 6.0),
             Pos2::new(inner.max.x, inner.max.y - footer_h - 6.0),
         );
-        let mut mid_child = ui.new_child(egui::UiBuilder::new().max_rect(mid_rect));
+        let mut mid_child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(mid_rect)
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        );
         mid_child.set_clip_rect(mid_rect);
         let badge_text = entry.status_badge_tr();
         let (badge_bg, badge_fg) = if entry.id.is_coming_soon() {
@@ -1713,6 +1739,24 @@ impl AnvilForgeApp {
             if fluent_secondary_btn(ui, pal, "Yenile", 74.0).clicked() {
                 self.refresh_local_state();
             }
+            let missing_paths: Vec<PathBuf> = self
+                .recent_files
+                .iter()
+                .filter(|e| !e.exists)
+                .map(|e| e.path.clone())
+                .collect();
+            if !missing_paths.is_empty() {
+                let lbl = format!("Eksikleri Temizle ({})", missing_paths.len());
+                if fluent_secondary_btn(ui, pal, &lbl, 146.0).clicked() {
+                    let removed = self.settings.hide_many_recent(&missing_paths);
+                    remove_recent_from_app_files(&missing_paths);
+                    self.refresh_local_state();
+                    self.status_banner = Some((
+                        format!("{} eksik dosya kaydı listeden temizlendi.", removed),
+                        false,
+                    ));
+                }
+            }
         });
         ui.add_space(10.0);
 
@@ -1805,6 +1849,7 @@ impl AnvilForgeApp {
         let mut open_target: Option<PathBuf> = None;
         let mut pin_target: Option<PathBuf> = None;
         let mut reveal_target: Option<PathBuf> = None;
+        let mut remove_target: Option<(PathBuf, String)> = None;
 
         Frame::new()
             .fill(pal.card_bg)
@@ -1835,21 +1880,30 @@ impl AnvilForgeApp {
 
                     let btn_sz = 26.0_f32;
                     let btn_gap = 4.0_f32;
-                    let r_folder = Rect::from_center_size(
+                    let r_remove = Rect::from_center_size(
                         Pos2::new(row_rect.max.x - 18.0, row_rect.center().y),
+                        Vec2::splat(btn_sz),
+                    );
+                    let r_folder = Rect::from_center_size(
+                        Pos2::new(r_remove.min.x - btn_gap - btn_sz * 0.5, row_rect.center().y),
                         Vec2::splat(btn_sz),
                     );
                     let r_pin = Rect::from_center_size(
                         Pos2::new(r_folder.min.x - btn_gap - btn_sz * 0.5, row_rect.center().y),
                         Vec2::splat(btn_sz),
                     );
-                    let show_size = row_w >= 460.0;
+                    let show_size = row_w >= 490.0;
                     let controls_left = if show_size {
                         r_pin.min.x - 62.0
                     } else {
                         r_pin.min.x - 8.0
                     };
 
+                    let remove_resp = ui.interact(
+                        r_remove,
+                        Id::new(("recent_remove", idx, &item.file_name)),
+                        Sense::click(),
+                    );
                     let folder_resp = ui.interact(
                         r_folder,
                         Id::new(("recent_folder", idx, &item.file_name)),
@@ -1861,13 +1915,16 @@ impl AnvilForgeApp {
                         Sense::click(),
                     );
 
-                    let row_hovered =
-                        row_resp.hovered() || folder_resp.hovered() || pin_resp.hovered();
+                    let row_hovered = row_resp.hovered()
+                        || remove_resp.hovered()
+                        || folder_resp.hovered()
+                        || pin_resp.hovered();
                     if row_hovered {
                         ui.painter()
                             .rect_filled(row_rect, CornerRadius::same(6), pal.btn_hover_bg);
                     }
                     if (row_resp.hovered() && item.exists)
+                        || remove_resp.hovered()
                         || folder_resp.hovered()
                         || pin_resp.hovered()
                     {
@@ -1963,6 +2020,26 @@ impl AnvilForgeApp {
                         pal.icon_stroke,
                     );
 
+                    if remove_resp.hovered() {
+                        let red_bg = if pal.dark {
+                            Color32::from_rgba_unmultiplied(239, 68, 68, 42)
+                        } else {
+                            Color32::from_rgba_unmultiplied(220, 38, 38, 28)
+                        };
+                        ui.painter()
+                            .rect_filled(r_remove, CornerRadius::same(5), red_bg);
+                    }
+                    paint_icon(
+                        ui.painter(),
+                        r_remove.shrink(5.5),
+                        Icon::Close,
+                        if remove_resp.hovered() {
+                            pal.danger_red
+                        } else {
+                            pal.text_muted
+                        },
+                    );
+
                     let pin_clicked = pin_resp
                         .on_hover_text(if item.pinned {
                             "Sabitlemeyi Kaldır"
@@ -1971,6 +2048,9 @@ impl AnvilForgeApp {
                         })
                         .clicked();
                     let folder_clicked = folder_resp.on_hover_text("Klasörde Göster").clicked();
+                    let remove_clicked = remove_resp
+                        .on_hover_text("Listeden Kaldır (dosya diskten silinmez)")
+                        .clicked();
 
                     let row_tip = if item.exists {
                         format!(
@@ -1981,7 +2061,9 @@ impl AnvilForgeApp {
                     } else {
                         format!("{}\nBu dosya taşınmış veya silinmiş.", item.path.display())
                     };
-                    if pin_clicked {
+                    if remove_clicked {
+                        remove_target = Some((item.path.clone(), item.file_name.clone()));
+                    } else if pin_clicked {
                         pin_target = Some(item.path.clone());
                     } else if folder_clicked {
                         reveal_target = Some(item.path.clone());
@@ -1991,6 +2073,12 @@ impl AnvilForgeApp {
                 }
             });
 
+        if let Some((p, name)) = remove_target {
+            self.settings.hide_recent(&p);
+            remove_recent_from_app_files(std::slice::from_ref(&p));
+            self.refresh_local_state();
+            self.status_banner = Some((format!("'{}' son dosyalardan kaldırıldı.", name), false));
+        }
         if let Some(p) = open_target {
             self.open_file_routed(ctx, &p);
         }

@@ -13,6 +13,7 @@ pub enum Icon {
     Folder,
     Pin,
     PinFilled,
+    Close,
     ThemeSun,
     ThemeMoon,
 }
@@ -96,6 +97,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.rect_filled(body, CornerRadius::same(1), color);
             painter.line_segment([p(-4.2, 0.8), p(4.2, 0.8)], st);
             painter.line_segment([p(0.0, 0.8), p(0.0, 6.0)], st);
+        }
+        Icon::Close => {
+            painter.line_segment([p(-4.2, -4.2), p(4.2, 4.2)], st);
+            painter.line_segment([p(4.2, -4.2), p(-4.2, 4.2)], st);
         }
         Icon::ThemeSun => {
             painter.circle_stroke(c, 2.8 * u, st);

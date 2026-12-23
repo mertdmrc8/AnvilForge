@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crate::catalog::{fold_turkish_search, normalize_path_key, route_file_to_app, AppId};
-use crate::settings::{local_app_data_root, ForgeSettings};
+use crate::settings::{local_app_data_root, write_file_atomic, ForgeSettings};
 
 #[derive(Clone, Debug)]
 pub struct RecentFileEntry {
@@ -79,10 +79,13 @@ pub fn collect_recent_files_from_sources(
         }
     }
 
-    // Türkçe Unicode + ayırıcı (`/` vs `\`) duyarlı tekilleştirme
+    // Türkçe Unicode + ayırıcı (`/` vs `\`) duyarlı tekilleştirme + gizlenenleri dışlama
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<RecentFileEntry> = Vec::new();
     for (path, app) in raw_entries {
+        if settings.is_hidden_recent(&path) {
+            continue;
+        }
         let key = normalize_path_key(&path);
         if key.is_empty() || !seen.insert(key) {
             continue;
@@ -125,6 +128,62 @@ pub fn collect_recent_files_from_sources(
             .then_with(|| b.modified_secs.cmp(&a.modified_secs))
     });
     out
+}
+
+/// Seçilen yolları `AnvilGrid/recent_files.json` ve `AnvilWrite/settings.json` son dosyalar listelerinden
+/// diğer tüm ayarları koruyarak atomik olarak kaldırır (diskteki asıl dosyaya DOKUNMAZ!).
+pub fn remove_recent_from_sources(
+    grid_recent_path: &Path,
+    write_settings_path: &Path,
+    targets: &[PathBuf],
+) {
+    let keys: HashSet<String> = targets
+        .iter()
+        .map(|p| normalize_path_key(p))
+        .filter(|k| !k.is_empty())
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+
+    if let Ok(raw) = fs::read_to_string(grid_recent_path) {
+        if let Ok(mut paths) = serde_json::from_str::<Vec<PathBuf>>(&raw) {
+            let before = paths.len();
+            paths.retain(|p| !keys.contains(&normalize_path_key(p)));
+            if paths.len() != before {
+                if let Ok(json) = serde_json::to_string_pretty(&paths) {
+                    let _ = write_file_atomic(grid_recent_path, &json);
+                }
+            }
+        }
+    }
+
+    if let Ok(raw) = fs::read_to_string(write_settings_path) {
+        if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let mut changed = false;
+            if let Some(arr) = val.get_mut("recent_files").and_then(|v| v.as_array_mut()) {
+                let before = arr.len();
+                arr.retain(|item| {
+                    item.as_str()
+                        .map(|s| !keys.contains(&normalize_path_key(Path::new(s))))
+                        .unwrap_or(true)
+                });
+                changed = arr.len() != before;
+            }
+            if changed {
+                if let Ok(json) = serde_json::to_string_pretty(&val) {
+                    let _ = write_file_atomic(write_settings_path, &json);
+                }
+            }
+        }
+    }
+}
+
+pub fn remove_recent_from_app_files(targets: &[PathBuf]) {
+    let root = local_app_data_root();
+    let grid_recent = root.join("AnvilGrid").join("recent_files.json");
+    let write_settings = root.join("AnvilWrite").join("settings.json");
+    remove_recent_from_sources(&grid_recent, &write_settings, targets);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

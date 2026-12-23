@@ -21,6 +21,7 @@ pub struct ForgeSettings {
     pub auto_check_updates: bool,
     pub minimize_on_launch: bool,
     pub pinned_files: Vec<String>,
+    pub hidden_recent_files: Vec<String>,
     pub custom_app_paths: HashMap<AppId, PathBuf>,
 }
 
@@ -32,6 +33,7 @@ impl Default for ForgeSettings {
             auto_check_updates: true,
             minimize_on_launch: false,
             pinned_files: Vec::new(),
+            hidden_recent_files: Vec::new(),
             custom_app_paths: HashMap::new(),
         }
     }
@@ -43,7 +45,7 @@ pub fn local_app_data_root() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-fn write_file_atomic(target: &Path, content: &str) -> Result<(), String> {
+pub(crate) fn write_file_atomic(target: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Klasör oluşturulamadı ({}): {}", parent.display(), e))?;
@@ -112,6 +114,53 @@ impl ForgeSettings {
                 .insert(0, path.to_string_lossy().to_string());
             self.save();
             true
+        }
+    }
+
+    pub fn is_hidden_recent(&self, path: &Path) -> bool {
+        let key = normalize_path_key(path);
+        self.hidden_recent_files.iter().any(|h| h == &key)
+    }
+
+    pub fn hide_recent(&mut self, path: &Path) {
+        let key = normalize_path_key(path);
+        if key.is_empty() {
+            return;
+        }
+        self.pinned_files
+            .retain(|p| normalize_path_key(Path::new(p)) != key);
+        if !self.hidden_recent_files.iter().any(|h| h == &key) {
+            self.hidden_recent_files.push(key);
+        }
+        self.save();
+    }
+
+    pub fn hide_many_recent(&mut self, paths: &[PathBuf]) -> usize {
+        let mut count = 0usize;
+        for path in paths {
+            let key = normalize_path_key(path);
+            if key.is_empty() {
+                continue;
+            }
+            self.pinned_files
+                .retain(|p| normalize_path_key(Path::new(p)) != key);
+            if !self.hidden_recent_files.iter().any(|h| h == &key) {
+                self.hidden_recent_files.push(key);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.save();
+        }
+        count
+    }
+
+    pub fn unhide_recent(&mut self, path: &Path) {
+        let key = normalize_path_key(path);
+        let before = self.hidden_recent_files.len();
+        self.hidden_recent_files.retain(|h| h != &key);
+        if self.hidden_recent_files.len() != before {
+            self.save();
         }
     }
 }
