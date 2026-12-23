@@ -1,9 +1,17 @@
-//! Keskin Türkçe destekli Windows sistem yazı tipleri (`Segoe UI` + `Segoe UI Semibold`).
+//! Keskin Türkçe destekli Windows sistem yazı tipleri (`Segoe UI` + `Segoe UI Semibold`
+//! + Windows 11 `Segoe Fluent Icons`) ve sıfır ek yükle tam-piksel çizim ayarları.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use egui::{FontData, FontDefinitions, FontFamily};
+
+static FLUENT_ICONS_LOADED: AtomicBool = AtomicBool::new(false);
+
+pub fn has_fluent_icons() -> bool {
+    FLUENT_ICONS_LOADED.load(Ordering::Relaxed)
+}
 
 pub fn init_system_fonts(ctx: &egui::Context) {
     let mut defs = FontDefinitions::default();
@@ -84,5 +92,34 @@ pub fn init_system_fonts(ctx: &egui::Context) {
             .push("ui_symbol".to_string());
     }
 
+    // Windows 11 Segoe Fluent Icons (yedek: Windows 10 Segoe MDL2 Assets)
+    let mut loaded_icons = false;
+    for name in ["SegoeIcons.ttf", "segmdl2.ttf"] {
+        let p = fonts_dir.join(name);
+        if let Ok(bytes) = std::fs::read(&p) {
+            if bytes.len() > 4096 {
+                defs.font_data.insert(
+                    "fluent_icons".to_string(),
+                    Arc::new(FontData::from_owned(bytes)),
+                );
+                defs.families.insert(
+                    FontFamily::Name("fluent_icons".into()),
+                    vec!["fluent_icons".to_string()],
+                );
+                loaded_icons = true;
+                break;
+            }
+        }
+    }
+    FLUENT_ICONS_LOADED.store(loaded_icons, Ordering::Relaxed);
+
     ctx.set_fonts(defs);
+    // Sıfır ek GPU/RAM maliyetiyle tam piksel hizalı, keskin 1px kenarlıklar ve metinler
+    ctx.tessellation_options_mut(|opts| {
+        opts.round_text_to_pixels = true;
+        opts.round_line_segments_to_pixels = true;
+        opts.round_rects_to_pixels = true;
+        opts.feathering = true;
+        opts.feathering_size_in_pixels = 0.65;
+    });
 }

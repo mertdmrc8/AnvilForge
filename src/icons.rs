@@ -1,6 +1,6 @@
-//! Saf anti-aliased vektör arayüz simgeleri (emoji kullanılmaz — UI/UX Pro Max uyumlu).
+//! Windows 11 `Segoe Fluent Icons` öncelikli, tam piksel hizalı vektör yedekli arayüz simgeleri.
 
-use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Stroke, Vec2};
+use egui::{Align2, Color32, CornerRadius, FontFamily, FontId, Painter, Pos2, Rect, Stroke, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
@@ -18,12 +18,42 @@ pub enum Icon {
     ThemeMoon,
 }
 
+fn fluent_glyph(icon: Icon) -> &'static str {
+    match icon {
+        Icon::Home => "\u{E80F}",
+        Icon::Apps => "\u{F0E2}",
+        Icon::Clock => "\u{E81C}",
+        Icon::Settings => "\u{E713}",
+        Icon::Search => "\u{E721}",
+        Icon::Refresh => "\u{E72C}",
+        Icon::Folder => "\u{E8B7}",
+        Icon::Pin => "\u{E718}",
+        Icon::PinFilled => "\u{E840}",
+        Icon::Close => "\u{E8BB}",
+        Icon::ThemeSun => "\u{E706}",
+        Icon::ThemeMoon => "\u{E708}",
+    }
+}
+
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
-    let c = rect.center();
     let s = rect.width().min(rect.height());
+    let c = Pos2::new(rect.center().x.round(), rect.center().y.round());
+
+    if crate::fonts::has_fluent_icons() {
+        let glyph_px = (s * 0.88).round().clamp(11.0, 24.0);
+        painter.text(
+            c,
+            Align2::CENTER_CENTER,
+            fluent_glyph(icon),
+            FontId::new(glyph_px, FontFamily::Name("fluent_icons".into())),
+            color,
+        );
+        return;
+    }
+
     let u = s / 16.0;
     let st = Stroke::new((1.4 * u).clamp(1.2, 2.0), color);
-    let p = |dx: f32, dy: f32| Pos2::new(c.x + dx * u, c.y + dy * u);
+    let p = |dx: f32, dy: f32| Pos2::new((c.x + dx * u).round() + 0.5, (c.y + dy * u).round() + 0.5);
 
     match icon {
         Icon::Home => {

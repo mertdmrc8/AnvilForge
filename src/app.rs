@@ -111,6 +111,7 @@ pub struct AnvilForgeApp {
 
     forge_tex: Option<TextureHandle>,
     app_textures: HashMap<AppId, TextureHandle>,
+    last_icon_ppp: f32,
 
     /// Duyarlı yerleşim ve çakışma testi telemetrisi
     #[allow(dead_code)]
@@ -182,6 +183,7 @@ impl AnvilForgeApp {
             pending_start_minimized: start_minimized && !cfg!(test),
             forge_tex: None,
             app_textures: HashMap::new(),
+            last_icon_ppp: 0.0,
             last_top_bar_bounds: (0.0, 1140.0),
             last_sidebar_width: 200.0,
             last_card_rects: Vec::new(),
@@ -741,8 +743,17 @@ impl AnvilForgeApp {
     }
 
     fn ensure_textures(&mut self, ctx: &egui::Context) {
+        let ppp = ctx.pixels_per_point().clamp(1.0, 3.0);
+        if (ppp - self.last_icon_ppp).abs() > 0.05 {
+            self.forge_tex = None;
+            self.app_textures.clear();
+            self.last_icon_ppp = ppp;
+        }
+        let title_px = (20.0 * ppp).round().clamp(20.0, 64.0) as u32;
+        let card_px = (40.0 * ppp).round().clamp(40.0, 128.0) as u32;
         if self.forge_tex.is_none() {
-            self.forge_tex = load_png_texture(ctx, "anvilforge_icon_tex", crate::FORGE_ICON_PNG);
+            self.forge_tex =
+                load_png_texture_sized(ctx, "anvilforge_icon_tex", crate::FORGE_ICON_PNG, title_px);
         }
         for (id, bytes, name) in [
             (AppId::AnvilGrid, crate::GRID_ICON_PNG, "anvilgrid_icon_tex"),
@@ -750,7 +761,7 @@ impl AnvilForgeApp {
             (AppId::AnvilPress, crate::PRESS_ICON_PNG, "anvilpress_icon_tex"),
         ] {
             self.app_textures.entry(id).or_insert_with(|| {
-                load_png_texture(ctx, name, bytes).unwrap_or_else(|| {
+                load_png_texture_sized(ctx, name, bytes, card_px).unwrap_or_else(|| {
                     ctx.load_texture(
                         name,
                         ColorImage::new([1, 1], Color32::TRANSPARENT),
@@ -3167,10 +3178,22 @@ fn sidebar_nav_item(
     }
 }
 
-fn load_png_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<TextureHandle> {
+fn load_png_texture_sized(
+    ctx: &egui::Context,
+    name: &str,
+    bytes: &[u8],
+    target_px: u32,
+) -> Option<TextureHandle> {
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
-    let cimg = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+    let target = target_px.max(16);
+    let final_img = if w > target || h > target {
+        image::imageops::resize(&img, target, target, image::imageops::FilterType::Lanczos3)
+    } else {
+        img
+    };
+    let (fw, fh) = final_img.dimensions();
+    let cimg = ColorImage::from_rgba_unmultiplied([fw as usize, fh as usize], final_img.as_raw());
     Some(ctx.load_texture(name, cimg, TextureOptions::LINEAR))
 }
 
