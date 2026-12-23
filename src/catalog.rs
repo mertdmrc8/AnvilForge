@@ -1,5 +1,5 @@
 //! Anvil uygulama kataloğu, Windows Kayıt Defteri + klasör otomatik algılama,
-//! akıllı dosya uzantısı yönlendiricisi ve süreç başlatıcısı.
+//! akıllı dosya uzantısı yönlendiricisi ve güvenli Win32 başlatıcıları.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -103,6 +103,7 @@ impl AppId {
 pub struct InstalledInfo {
     pub exe_path: PathBuf,
     pub version: Option<String>,
+    pub is_custom_path: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +157,7 @@ impl AppEntry {
             }
             (Some(inst), _) => match &inst.version {
                 Some(v) => format!("v{} • Kurulu", v),
+                None if inst.is_custom_path => "Özel Yol • Kurulu".to_string(),
                 None => "Kurulu".to_string(),
             },
             (None, Some(latest)) => format!("Kurulu Değil • v{}", latest),
@@ -173,6 +175,32 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
+/// Türkçe duyarlı küçük harf + noktalı İ/I katlama (arama & eşleştirme için).
+pub fn fold_turkish_search(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            'İ' => out.push('i'),
+            'I' => out.push('ı'),
+            '\u{0307}' => {} // Birleşik nokta artığını temizle
+            other => {
+                for lc in other.to_lowercase() {
+                    if lc != '\u{0307}' {
+                        out.push(lc);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Windows dosya yolu tekilleştirme anahtarı (Unicode küçük harf + `\` normalizasyonu).
+pub fn normalize_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    fold_turkish_search(&raw)
+}
+
 /// Dosya uzantısına göre hangi Anvil uygulamasının açacağını belirler.
 pub fn route_file_to_app(path: &Path) -> Option<AppId> {
     let ext = path
@@ -187,6 +215,23 @@ pub fn route_file_to_app(path: &Path) -> Option<AppId> {
     }
 }
 
+/// Harici URL güvenlik doğrulaması (yalnızca `http://` ve `https://`, kontrol/boşluk karakteri yasak).
+pub fn validate_external_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Geçersiz bağlantı: boşluk veya kontrol karakteri içeremez.".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err("Yalnızca http:// ve https:// bağlantıları açılabilir.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Belirli bir uygulamanın kurulu `.exe` yolunu ve sürümünü algılar.
 pub fn detect_installed_app(
     id: AppId,
@@ -196,24 +241,35 @@ pub fn detect_installed_app(
         return None;
     }
 
-    // 1. Kullanıcının özel belirlediği yol
+    let reg_info = read_inno_registry_info(id);
+
+    // 1. Kullanıcının özel belirlediği yol (kayıt defteri sürümü yalnızca aynı exe ise eşleştirilir!)
     if let Some(custom) = custom_paths.get(&id) {
         if custom.is_file() {
-            let ver = read_inno_registry_info(id).and_then(|(_, v)| v);
+            let matching_ver = reg_info.as_ref().and_then(|(rdir, rver)| {
+                let reg_exe = rdir.join(id.exe_name());
+                if normalize_path_key(&reg_exe) == normalize_path_key(custom) {
+                    rver.clone()
+                } else {
+                    None
+                }
+            });
             return Some(InstalledInfo {
                 exe_path: custom.clone(),
-                version: ver,
+                version: matching_ver,
+                is_custom_path: true,
             });
         }
     }
 
     // 2. Windows Inno Setup Uninstall Kayıt Defteri (en güvenilir sürüm + yol kaynağı)
-    if let Some((reg_dir, reg_ver)) = read_inno_registry_info(id) {
+    if let Some((reg_dir, reg_ver)) = reg_info.clone() {
         let exe = reg_dir.join(id.exe_name());
         if exe.is_file() {
             return Some(InstalledInfo {
                 exe_path: exe,
                 version: reg_ver,
+                is_custom_path: false,
             });
         }
     }
@@ -236,7 +292,6 @@ pub fn detect_installed_app(
             candidates.push(dir.join(id.exe_name()));
             if let Some(parent) = dir.parent() {
                 candidates.push(parent.join(id.name()).join(id.exe_name()));
-                // Geliştirme çalışma dizini yedeği (../AnvilGrid/target/release/AnvilGrid.exe)
                 if let Some(root) = parent.parent() {
                     candidates.push(
                         root.join(id.name())
@@ -249,12 +304,12 @@ pub fn detect_installed_app(
         }
     }
 
-    let reg_ver = read_inno_registry_info(id).and_then(|(_, v)| v);
     for cand in candidates {
         if cand.is_file() {
             return Some(InstalledInfo {
                 exe_path: cand,
-                version: reg_ver,
+                version: None,
+                is_custom_path: false,
             });
         }
     }
@@ -278,17 +333,19 @@ pub fn launch_app(exe_path: &Path, file_arg: Option<&Path>) -> Result<(), String
         .map_err(|e| format!("Uygulama başlatılamadı: {}", e))
 }
 
-/// Dosyayı Windows Gezgini'nde seçili olarak gösterir.
+/// Dosyayı Windows Gezgini'nde seçili olarak gösterir (boşluk/virgül güvenli ayrı argümanlarla).
 pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         let mut cmd = Command::new("explorer.exe");
         if path.is_file() {
-            cmd.arg(format!("/select,{}", path.display()));
-        } else if let Some(parent) = path.parent() {
+            cmd.arg("/select,").arg(path);
+        } else if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
             cmd.arg(parent);
-        } else {
+        } else if path.is_dir() {
             cmd.arg(path);
+        } else {
+            return Err(format!("Klasör bulunamadı: {}", path.display()));
         }
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.spawn()
@@ -304,6 +361,9 @@ pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
 
 /// Bir klasörü Windows Gezgini'nde açar.
 pub fn open_folder(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("Klasör mevcut değil: {}", dir.display()));
+    }
     #[cfg(windows)]
     {
         let mut cmd = Command::new("explorer.exe");
@@ -315,29 +375,57 @@ pub fn open_folder(dir: &Path) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = dir;
         Ok(())
     }
 }
 
-/// Harici bir URL'yi güvenli şema kontrolüyle varsayılan tarayıcıda açar.
+/// Harici bir URL'yi `cmd.exe` kabuğu OLMADAN doğrudan Win32 `ShellExecuteW` ile güvenli biçimde açar.
 pub fn open_external_url(url: &str) -> Result<(), String> {
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return Err("Yalnızca http:// ve https:// bağlantıları açılabilir.".to_string());
-    }
+    let clean = validate_external_url(url)?;
     #[cfg(windows)]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Bağlantı açılamadı: {}", e))
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        let op: Vec<u16> = OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let target: Vec<u16> = OsStr::new(&clean)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let res = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        if res > 32 {
+            Ok(())
+        } else {
+            Err(format!("Bağlantı açılamadı (Win32 hata kodu: {})", res))
+        }
     }
     #[cfg(not(windows))]
     {
-        let _ = trimmed;
+        let _ = clean;
         Ok(())
     }
 }
@@ -348,8 +436,8 @@ fn read_inno_registry_info(id: AppId) -> Option<(PathBuf, Option<String>)> {
     use std::os::windows::ffi::OsStrExt;
 
     type Hkey = isize;
-    const HKEY_LOCAL_MACHINE: Hkey = -2147483646; // 0x80000002
-    const HKEY_CURRENT_USER: Hkey = -2147483647; // 0x80000001
+    const HKEY_LOCAL_MACHINE: Hkey = -2147483646;
+    const HKEY_CURRENT_USER: Hkey = -2147483647;
     const KEY_READ: u32 = 0x20019;
     const REG_SZ: u32 = 1;
     const REG_EXPAND_SZ: u32 = 2;
@@ -409,7 +497,11 @@ fn read_inno_registry_info(id: AppId) -> Option<(PathBuf, Option<String>)> {
             buf.pop();
         }
         let s = String::from_utf16_lossy(&buf).trim().to_string();
-        if s.is_empty() { None } else { Some(s) }
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
     }
 
     let guid = id.inno_app_guid()?;

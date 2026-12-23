@@ -1,6 +1,12 @@
-//! Anvil Forge ana uygulama durumu ve UI/UX Pro Max Fluent arayüzü.
+//! Anvil Forge — UI/UX Pro Max tam duyarlı (responsive) Fluent arayüzü.
+//!
+//! 640px'ten 2560px'e kadar sıfır sıkışma, sıfır taşma ve sıfır boşluk:
+//! - 3 kademeli duyarlı sol menü (`200px` tam → `164px` kompakt → `56px` simge rayı)
+//! - Eşit yükseklikli, alt eylem şeridi sabitli uygulama kartları (3 / 2 / 1 sütun)
+//! - Sabit 46px piksel-hizalı Son Dosyalar satırları (sıfır dikey boşluk, tam kırpma)
+//! - Çerçevesiz 36px birleşik Fluent üst bar (`− □/❐ ×`)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
@@ -11,12 +17,12 @@ use egui::{
 };
 
 use crate::catalog::{
-    detect_installed_app, is_newer_version, launch_app, open_external_url, open_folder,
-    reveal_in_explorer, route_file_to_app, AppEntry, AppId,
+    detect_installed_app, fold_turkish_search, is_newer_version, launch_app, open_external_url,
+    open_folder, reveal_in_explorer, route_file_to_app, AppEntry, AppId,
 };
 use crate::icons::{paint_icon, Icon};
 use crate::recent::{collect_recent_files, filter_recent_entries, RecentFileEntry, RecentFilter};
-use crate::settings::{sync_theme_to_all_apps, ForgeSettings};
+use crate::settings::{sync_theme_to_installed_apps, ForgeSettings};
 use crate::theme::{
     apply_forge_theme, bold_font, fluent_primary_btn_colored, fluent_secondary_btn, paint_badge,
     regular_font, ForgePalette, ThemeMode,
@@ -27,7 +33,7 @@ use crate::updater::{
 };
 use crate::win_chrome;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NavTab {
     Home,
     Apps,
@@ -72,7 +78,10 @@ pub struct AnvilForgeApp {
 
     pub forge_latest: Option<RepoRelease>,
     pub forge_busy: Option<String>,
-    pub checking_updates: bool,
+    pub pending_release_checks: usize,
+    pub check_generation: u64,
+    pub check_had_error: bool,
+    pub update_queue: VecDeque<UpdateTarget>,
     pub status_banner: Option<(String, bool)>,
 
     pub command_palette_open: bool,
@@ -89,8 +98,15 @@ pub struct AnvilForgeApp {
     forge_tex: Option<TextureHandle>,
     app_textures: HashMap<AppId, TextureHandle>,
 
-    /// Test & responsive telemetrisi: `(left_end_x, right_min_x)`
+    /// Duyarlı yerleşim ve çakışma testi telemetrisi
+    #[allow(dead_code)]
     pub last_top_bar_bounds: (f32, f32),
+    #[allow(dead_code)]
+    pub last_sidebar_width: f32,
+    #[allow(dead_code)]
+    pub last_card_rects: Vec<Rect>,
+    #[allow(dead_code)]
+    pub last_recent_row_rects: Vec<Rect>,
 }
 
 impl AnvilForgeApp {
@@ -111,7 +127,10 @@ impl AnvilForgeApp {
             recent_search: String::new(),
             forge_latest: None,
             forge_busy: None,
-            checking_updates: false,
+            pending_release_checks: 0,
+            check_generation: 0,
+            check_had_error: false,
+            update_queue: VecDeque::new(),
             status_banner: None,
             command_palette_open: false,
             command_query: String::new(),
@@ -124,6 +143,9 @@ impl AnvilForgeApp {
             forge_tex: None,
             app_textures: HashMap::new(),
             last_top_bar_bounds: (0.0, 1140.0),
+            last_sidebar_width: 200.0,
+            last_card_rects: Vec::new(),
+            last_recent_row_rects: Vec::new(),
         };
         app.refresh_local_state();
         if !cfg!(test) && app.settings.auto_check_updates {
@@ -136,6 +158,18 @@ impl AnvilForgeApp {
         ForgePalette::for_mode(self.settings.theme)
     }
 
+    pub fn is_any_install_busy(&self) -> bool {
+        self.forge_busy.is_some() || self.apps.iter().any(|a| a.busy_status.is_some())
+    }
+
+    pub fn installed_app_ids(&self) -> Vec<AppId> {
+        self.apps
+            .iter()
+            .filter(|a| a.installed.is_some())
+            .map(|a| a.id)
+            .collect()
+    }
+
     pub fn refresh_local_state(&mut self) {
         for entry in &mut self.apps {
             entry.installed = detect_installed_app(entry.id, &self.settings.custom_app_paths);
@@ -144,12 +178,14 @@ impl AnvilForgeApp {
     }
 
     pub fn trigger_update_check(&mut self, ctx: &egui::Context) {
-        if self.checking_updates {
+        if self.pending_release_checks > 0 {
             return;
         }
-        self.checking_updates = true;
+        self.check_generation = self.check_generation.wrapping_add(1);
+        self.check_had_error = false;
         self.status_banner = Some(("Güncellemeler denetleniyor...".to_string(), false));
-        check_all_releases_async(self.bg_tx.clone(), ctx.clone());
+        self.pending_release_checks =
+            check_all_releases_async(self.check_generation, self.bg_tx.clone(), ctx.clone());
     }
 
     pub fn set_theme(&mut self, ctx: &egui::Context, mode: ThemeMode) {
@@ -158,13 +194,18 @@ impl AnvilForgeApp {
         apply_forge_theme(ctx, mode);
         self.applied_theme = Some(mode);
         if self.settings.sync_theme_to_apps && !cfg!(test) {
-            let n = sync_theme_to_all_apps(mode);
+            let ids = self.installed_app_ids();
+            let n = sync_theme_to_installed_apps(mode, &ids);
             self.status_banner = Some((
-                format!(
-                    "Tema '{}' olarak güncellendi ({} uygulamaya eşitlendi).",
-                    mode.short_label_tr(),
-                    n
-                ),
+                if n > 0 {
+                    format!(
+                        "Tema '{}' olarak güncellendi ({} uygulamaya eşitlendi).",
+                        mode.short_label_tr(),
+                        n
+                    )
+                } else {
+                    format!("Tema '{}' olarak güncellendi.", mode.short_label_tr())
+                },
                 false,
             ));
         }
@@ -175,6 +216,16 @@ impl AnvilForgeApp {
             .as_ref()
             .map(|r| is_newer_version(CURRENT_VERSION, &r.version))
             .unwrap_or(false)
+    }
+
+    pub fn installed_available_count(&self) -> (usize, usize) {
+        let total = self.apps.iter().filter(|a| !a.id.is_coming_soon()).count();
+        let inst = self
+            .apps
+            .iter()
+            .filter(|a| !a.id.is_coming_soon() && a.installed.is_some())
+            .count();
+        (inst, total)
     }
 
     pub fn pending_app_update_count(&self) -> usize {
@@ -261,8 +312,14 @@ impl AnvilForgeApp {
                     "md", "markdown", "txt",
                 ],
             )
-            .add_filter("Elektronik Tablo (*.xlsx, *.csv, *.ods)", &["xlsx", "xlsm", "xlsb", "xls", "csv", "tsv", "ods"])
-            .add_filter("Belge (*.docx, *.rtf, *.md, *.txt, *.awdoc)", &["docx", "awdoc", "rtf", "md", "markdown", "txt"])
+            .add_filter(
+                "Elektronik Tablo (*.xlsx, *.csv, *.ods)",
+                &["xlsx", "xlsm", "xlsb", "xls", "csv", "tsv", "ods"],
+            )
+            .add_filter(
+                "Belge (*.docx, *.rtf, *.md, *.txt, *.awdoc)",
+                &["docx", "awdoc", "rtf", "md", "markdown", "txt"],
+            )
             .pick_file()
         {
             self.open_file_routed(ctx, &path);
@@ -270,12 +327,38 @@ impl AnvilForgeApp {
     }
 
     pub fn start_install_or_update(&mut self, ctx: &egui::Context, target: UpdateTarget) {
+        // Eşzamanlı UAC / geçici dosya çakışmasını önle: bir kurulum sürüyorsa kuyruğa ekle!
+        if self.is_any_install_busy() {
+            if !self.update_queue.contains(&target) {
+                self.update_queue.push_back(target);
+                self.status_banner = Some((
+                    format!(
+                        "{} sıraya alındı (mevcut kurulum bitince otomatik başlayacak).",
+                        target.display_name()
+                    ),
+                    false,
+                ));
+            }
+            return;
+        }
+
         let (dl_url, is_setup, html_url) = match target {
             UpdateTarget::Forge => {
                 if let Some(ref r) = self.forge_latest {
-                    (r.download_url.clone(), r.is_setup_installer, Some(r.html_url.clone()))
+                    (
+                        r.download_url.clone(),
+                        r.is_setup_installer,
+                        Some(r.html_url.clone()),
+                    )
                 } else {
-                    (None, true, Some(format!("https://github.com/{}/AnvilForge/releases", crate::updater::GITHUB_OWNER)))
+                    (
+                        None,
+                        false,
+                        Some(format!(
+                            "https://github.com/{}/AnvilForge/releases",
+                            crate::updater::GITHUB_OWNER
+                        )),
+                    )
                 }
             }
             UpdateTarget::App(id) => {
@@ -286,21 +369,30 @@ impl AnvilForgeApp {
                         entry.latest_html_url.clone(),
                     )
                 } else {
-                    (None, true, None)
+                    (None, false, None)
                 }
             }
         };
 
-        let Some(url) = dl_url else {
+        let Some(url) = dl_url.filter(|_| is_setup) else {
             if let Some(page) = html_url {
-                let _ = open_external_url(&page);
-                self.status_banner = Some((
-                    format!("{} sürüm sayfası tarayıcıda açıldı.", target.display_name()),
-                    false,
-                ));
+                match open_external_url(&page) {
+                    Ok(()) => {
+                        self.status_banner = Some((
+                            format!("{} sürüm sayfası tarayıcıda açıldı.", target.display_name()),
+                            false,
+                        ));
+                    }
+                    Err(e) => {
+                        self.status_banner = Some((e, true));
+                    }
+                }
             } else {
                 self.status_banner = Some((
-                    format!("{} için indirme paketi henüz bulunamadı.", target.display_name()),
+                    format!(
+                        "{} için kurulum paketi bulunamadı. Önce Yenile (F5) deneyin.",
+                        target.display_name()
+                    ),
                     true,
                 ));
             }
@@ -315,32 +407,40 @@ impl AnvilForgeApp {
                 }
             }
         }
-        download_and_install_async(target, url, is_setup, self.bg_tx.clone(), ctx.clone());
+        download_and_install_async(target, url, self.bg_tx.clone(), ctx.clone());
     }
 
     pub fn update_all_available(&mut self, ctx: &egui::Context) {
-        let to_update: Vec<UpdateTarget> = self
+        let mut targets: Vec<UpdateTarget> = self
             .apps
             .iter()
             .filter(|a| a.has_update() && a.busy_status.is_none())
             .map(|a| UpdateTarget::App(a.id))
             .collect();
-        if to_update.is_empty() && self.forge_has_update() {
-            self.start_install_or_update(ctx, UpdateTarget::Forge);
-            return;
+        // Anvil Forge kendini en sona koyar (çünkü kendi güncellemesi uygulamayı kapatır!)
+        if self.forge_has_update() && self.forge_busy.is_none() {
+            targets.push(UpdateTarget::Forge);
         }
-        for t in to_update {
+        for t in targets {
             self.start_install_or_update(ctx, t);
         }
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
-        let mut received_any = false;
+        let mut finished_batch = false;
+        let mut launch_next_queued = false;
+
         while let Ok(ev) = self.bg_rx.try_recv() {
-            received_any = true;
             match ev {
-                ForgeBgEvent::ReleaseChecked { target, result } => {
-                    self.checking_updates = false;
+                ForgeBgEvent::ReleaseChecked {
+                    generation,
+                    target,
+                    result,
+                } => {
+                    if generation != self.check_generation {
+                        continue;
+                    }
+                    self.pending_release_checks = self.pending_release_checks.saturating_sub(1);
                     match (target, result) {
                         (UpdateTarget::Forge, Ok(rel)) => {
                             self.forge_latest = rel;
@@ -355,11 +455,15 @@ impl AnvilForgeApp {
                         }
                         (UpdateTarget::App(_), Ok(None)) => {}
                         (_, Err(err)) => {
+                            self.check_had_error = true;
                             self.status_banner = Some((
                                 format!("{} denetlenemedi: {}", target.display_name(), err),
                                 true,
                             ));
                         }
+                    }
+                    if self.pending_release_checks == 0 {
+                        finished_batch = true;
                     }
                 }
                 ForgeBgEvent::InstallProgress { target, status } => match target {
@@ -370,7 +474,7 @@ impl AnvilForgeApp {
                         }
                     }
                 },
-                ForgeBgEvent::InstallLaunched {
+                ForgeBgEvent::InstallFinished {
                     target,
                     is_self_update,
                 } => {
@@ -384,11 +488,14 @@ impl AnvilForgeApp {
                     }
                     self.refresh_local_state();
                     self.status_banner = Some((
-                        format!("{} kurulumu tamamlandı / başlatıldı.", target.display_name()),
+                        format!("{} kurulumu tamamlandı.", target.display_name()),
                         false,
                     ));
                     if is_self_update {
+                        self.update_queue.clear();
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else {
+                        launch_next_queued = true;
                     }
                 }
                 ForgeBgEvent::InstallError { target, error } => {
@@ -400,21 +507,28 @@ impl AnvilForgeApp {
                             }
                         }
                     }
-                    self.status_banner = Some((
-                        format!("{}: {}", target.display_name(), error),
-                        true,
-                    ));
+                    self.status_banner =
+                        Some((format!("{}: {}", target.display_name(), error), true));
+                    launch_next_queued = true;
                 }
             }
         }
-        if received_any && self.total_update_count() == 0 && !self.checking_updates {
-            if self
-                .status_banner
-                .as_ref()
-                .map(|(m, _)| m.contains("denetleniyor"))
-                .unwrap_or(false)
-            {
+
+        if finished_batch && !self.check_had_error {
+            let upd = self.total_update_count();
+            if upd == 0 {
                 self.status_banner = Some(("Tüm uygulamalar güncel.".to_string(), false));
+            } else {
+                self.status_banner = Some((
+                    format!("{} yeni güncelleme bulundu.", upd),
+                    false,
+                ));
+            }
+        }
+
+        if launch_next_queued && !self.is_any_install_busy() {
+            if let Some(next_target) = self.update_queue.pop_front() {
+                self.start_install_or_update(ctx, next_target);
             }
         }
     }
@@ -428,11 +542,15 @@ impl AnvilForgeApp {
             (AppId::AnvilWrite, crate::WRITE_ICON_PNG, "anvilwrite_icon_tex"),
             (AppId::AnvilPress, crate::PRESS_ICON_PNG, "anvilpress_icon_tex"),
         ] {
-            self.app_textures
-                .entry(id)
-                .or_insert_with(|| load_png_texture(ctx, name, bytes).unwrap_or_else(|| {
-                    ctx.load_texture(name, ColorImage::new([1, 1], Color32::TRANSPARENT), TextureOptions::LINEAR)
-                }));
+            self.app_textures.entry(id).or_insert_with(|| {
+                load_png_texture(ctx, name, bytes).unwrap_or_else(|| {
+                    ctx.load_texture(
+                        name,
+                        ColorImage::new([1, 1], Color32::TRANSPARENT),
+                        TextureOptions::LINEAR,
+                    )
+                })
+            });
         }
     }
 
@@ -477,13 +595,14 @@ impl AnvilForgeApp {
         self.ensure_textures(ctx);
         self.poll_background(ctx);
         self.handle_shortcuts(ctx);
+        self.last_card_rects.clear();
+        self.last_recent_row_rects.clear();
 
         if self.last_ram_poll.elapsed().as_secs() >= 2 {
             self.ram_mb = read_rss_mb();
             self.last_ram_poll = Instant::now();
         }
 
-        // Sürükle-bırak dosyalarını akıllı yönlendirme ile aç
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -496,36 +615,56 @@ impl AnvilForgeApp {
         }
 
         let pal = self.palette();
+        let screen_w = ctx.screen_rect().width();
 
         // 1. Birleşik 36px çerçevesiz Fluent üst başlık çubuğu
-        self.draw_top_bar(ctx, &pal);
+        self.draw_top_bar(ctx, &pal, screen_w);
 
-        // 2. Sol gezinme menüsü (dar ekranda otomatik kompakt 168px)
-        let screen_w = ctx.screen_rect().width();
-        let side_w = if screen_w < 920.0 { 168.0 } else { 204.0 };
-        self.draw_sidebar(ctx, &pal, side_w);
+        // 2. 3 kademeli duyarlı sol menü: >=1040 → 200px, 760..1040 → 164px, <760 → 56px simge rayı!
+        let (side_w, icon_rail) = if screen_w < 760.0 {
+            (56.0, true)
+        } else if screen_w < 1040.0 {
+            (164.0, false)
+        } else {
+            (200.0, false)
+        };
+        self.last_sidebar_width = side_w;
+        self.draw_sidebar(ctx, &pal, side_w, icon_rail);
 
-        // 3. Ana içerik alanı
+        // 3. Ana içerik alanı (kaydırma çubuğu için sağda temiz 14px nefes payı!)
+        let pad_left: i8 = if screen_w < 760.0 { 14 } else { 22 };
+        let pad_right: i8 = if screen_w < 760.0 { 14 } else { 20 };
+        let pad_y: i8 = if screen_w < 760.0 { 12 } else { 18 };
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
                     .fill(pal.canvas_bg)
-                    .inner_margin(Margin::symmetric(22, 18)),
+                    .inner_margin(Margin {
+                        left: pad_left,
+                        right: pad_right,
+                        top: pad_y,
+                        bottom: pad_y,
+                    }),
             )
             .show(ctx, |ui| {
-                // Üst bildirim şeridi (varsa)
                 if let Some((msg, is_err)) = self.status_banner.clone() {
                     self.draw_status_banner(ui, &pal, &msg, is_err);
                     ui.add_space(10.0);
                 }
 
                 egui::ScrollArea::vertical()
+                    .id_salt(("anvilforge_main_scroll", self.active_tab))
                     .auto_shrink([false, false])
-                    .show(ui, |ui| match self.active_tab {
-                        NavTab::Home => self.draw_home_view(ui, ctx, &pal),
-                        NavTab::Apps => self.draw_apps_view(ui, ctx, &pal),
-                        NavTab::Recent => self.draw_recent_view(ui, ctx, &pal),
-                        NavTab::Settings => self.draw_settings_view(ui, ctx, &pal),
+                    .show(ui, |ui| {
+                        // Kayan dikey kaydırma çubuğunun sağdaki butonları kapatmaması için 12px sağ boşluk
+                        let safe_w = (ui.available_width() - 12.0).max(240.0);
+                        ui.set_max_width(safe_w);
+                        match self.active_tab {
+                            NavTab::Home => self.draw_home_view(ui, ctx, &pal),
+                            NavTab::Apps => self.draw_apps_view(ui, ctx, &pal),
+                            NavTab::Recent => self.draw_recent_view(ui, ctx, &pal),
+                            NavTab::Settings => self.draw_settings_view(ui, ctx, &pal),
+                        }
                     });
             });
 
@@ -541,7 +680,7 @@ impl AnvilForgeApp {
         win_chrome::handle_borderless_window_resize(ctx);
     }
 
-    fn draw_top_bar(&mut self, ctx: &egui::Context, pal: &ForgePalette) {
+    fn draw_top_bar(&mut self, ctx: &egui::Context, pal: &ForgePalette, screen_w: f32) {
         let light_top = self.settings.theme.has_light_title_bar();
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let top_icon_col = if pal.dark || light_top {
@@ -565,6 +704,14 @@ impl AnvilForgeApp {
             .frame(
                 Frame::new()
                     .fill(pal.title_bg)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if pal.dark || light_top {
+                            pal.divider
+                        } else {
+                            Color32::from_rgba_unmultiplied(0, 0, 0, 30)
+                        },
+                    ))
                     .inner_margin(Margin {
                         left: 10,
                         right: 0,
@@ -575,7 +722,6 @@ impl AnvilForgeApp {
             .show(ctx, |ui| {
                 let bar_rect = ui.max_rect();
                 ui.horizontal_centered(|ui| {
-                    // Sol: Forge PNG simgesi + "Anvil Forge" + sürüm etiketi
                     if let Some(ref tex) = self.forge_tex {
                         ui.image((tex.id(), Vec2::splat(22.0)));
                     }
@@ -594,58 +740,77 @@ impl AnvilForgeApp {
                     if title_resp.double_clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
                     }
-                    ui.label(
-                        egui::RichText::new(format!("v{}", CURRENT_VERSION))
-                            .font(regular_font(10.5))
-                            .color(top_muted_col),
-                    );
-
-                    ui.add_space(14.0);
-
-                    // Hızlı Komut / Arama tetikleyicisi (`Ctrl+K`)
-                    let search_w = (ui.available_width() - 330.0).clamp(150.0, 260.0);
-                    let (sr, sresp) =
-                        ui.allocate_exact_size(Vec2::new(search_w, 24.0), Sense::click());
-                    if sresp.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    if screen_w >= 720.0 {
+                        ui.label(
+                            egui::RichText::new(format!("v{}", CURRENT_VERSION))
+                                .font(regular_font(10.5))
+                                .color(top_muted_col),
+                        );
                     }
-                    let search_bg = if pal.dark {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, if sresp.hovered() { 20 } else { 12 })
-                    } else if light_top {
-                        Color32::from_rgb(if sresp.hovered() { 232 } else { 238 }, 241, 246)
-                    } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, if sresp.hovered() { 44 } else { 28 })
-                    };
-                    ui.painter().rect_filled(sr, CornerRadius::same(12), search_bg);
-                    let icon_r = Rect::from_min_size(
-                        Pos2::new(sr.min.x + 8.0, sr.center().y - 6.0),
-                        Vec2::splat(12.0),
-                    );
-                    paint_icon(ui.painter(), icon_r, Icon::Search, top_muted_col);
-                    ui.painter().text(
-                        Pos2::new(icon_r.max.x + 6.0, sr.center().y),
-                        Align2::LEFT_CENTER,
-                        "Uygulama veya dosya ara...",
-                        regular_font(11.0),
-                        top_muted_col,
-                    );
-                    ui.painter().text(
-                        Pos2::new(sr.max.x - 8.0, sr.center().y),
-                        Align2::RIGHT_CENTER,
-                        "Ctrl+K",
-                        regular_font(10.0),
-                        top_muted_col,
-                    );
-                    if sresp.clicked() {
-                        self.command_palette_open = true;
-                        self.command_query.clear();
-                        self.command_selected = 0;
+
+                    if screen_w >= 700.0 {
+                        ui.add_space(12.0);
+                        let (search_w, placeholder) = if screen_w >= 920.0 {
+                            (236.0, "Uygulama veya dosya ara...")
+                        } else {
+                            (146.0, "Ara...")
+                        };
+                        let (sr, sresp) =
+                            ui.allocate_exact_size(Vec2::new(search_w, 24.0), Sense::click());
+                        if sresp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let search_bg = if pal.dark {
+                            Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                if sresp.hovered() { 22 } else { 12 },
+                            )
+                        } else if light_top {
+                            Color32::from_rgb(if sresp.hovered() { 230 } else { 238 }, 241, 246)
+                        } else {
+                            Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                if sresp.hovered() { 46 } else { 28 },
+                            )
+                        };
+                        ui.painter().rect_filled(sr, CornerRadius::same(12), search_bg);
+                        let icon_r = Rect::from_min_size(
+                            Pos2::new(sr.min.x + 8.0, sr.center().y - 6.0),
+                            Vec2::splat(12.0),
+                        );
+                        paint_icon(ui.painter(), icon_r, Icon::Search, top_muted_col);
+                        let clip = ui.painter().with_clip_rect(Rect::from_min_max(
+                            Pos2::new(icon_r.max.x + 5.0, sr.min.y),
+                            Pos2::new(sr.max.x - 42.0, sr.max.y),
+                        ));
+                        clip.text(
+                            Pos2::new(icon_r.max.x + 6.0, sr.center().y),
+                            Align2::LEFT_CENTER,
+                            placeholder,
+                            regular_font(11.0),
+                            top_muted_col,
+                        );
+                        ui.painter().text(
+                            Pos2::new(sr.max.x - 8.0, sr.center().y),
+                            Align2::RIGHT_CENTER,
+                            "Ctrl+K",
+                            regular_font(9.8),
+                            top_muted_col,
+                        );
+                        if sresp.clicked() {
+                            self.command_palette_open = true;
+                            self.command_query.clear();
+                            self.command_selected = 0;
+                        }
                     }
 
                     let left_end_x = ui.cursor().min.x;
                     let mut right_min_x = ui.max_rect().max.x;
 
-                    // Sağ: Pencere kontrol düğmeleri en sağa yaslı + Tema + Güncelleme hapı
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let ctrls_r = win_chrome::draw_window_control_buttons(
                             ui,
@@ -657,13 +822,13 @@ impl AnvilForgeApp {
                         right_min_x = right_min_x.min(ctrls_r.min.x);
 
                         ui.add_space(4.0);
-                        let (sep_r, _) = ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
+                        let (sep_r, _) =
+                            ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
                         ui.painter()
                             .rect_filled(sep_r, 0.0, top_icon_col.gamma_multiply(0.22));
                         ui.add_space(4.0);
                         right_min_x = right_min_x.min(sep_r.min.x - 4.0);
 
-                        // Tema hızlı geçiş düğmesi
                         let theme_icon = if self.settings.theme.is_dark() {
                             Icon::ThemeSun
                         } else {
@@ -674,7 +839,10 @@ impl AnvilForgeApp {
                             theme_icon,
                             top_icon_col,
                             light_top,
-                            &format!("Tema Değiştir (Şu an: {})", self.settings.theme.short_label_tr()),
+                            &format!(
+                                "Tema Değiştir (Şu an: {})",
+                                self.settings.theme.short_label_tr()
+                            ),
                         );
                         right_min_x = right_min_x.min(r_th.rect.min.x);
                         if r_th.clicked() {
@@ -682,13 +850,12 @@ impl AnvilForgeApp {
                             self.set_theme(ctx, next);
                         }
 
-                        // Yenile (`F5`)
                         let r_ref = top_bar_icon_btn(
                             ui,
                             Icon::Refresh,
                             top_icon_col,
                             light_top,
-                            "Kurulu uygulamaları ve güncellemeleri yenile (F5)",
+                            "Uygulamaları ve güncellemeleri yenile (F5)",
                         );
                         right_min_x = right_min_x.min(r_ref.rect.min.x);
                         if r_ref.clicked() {
@@ -696,10 +863,25 @@ impl AnvilForgeApp {
                             self.trigger_update_check(ctx);
                         }
 
-                        // Güncelleme hapı (sadece yeterli boşluk varsa)
-                        let rem = right_min_x - left_end_x - 10.0;
+                        if screen_w < 700.0 && right_min_x - left_end_x >= 38.0 {
+                            let r_s = top_bar_icon_btn(
+                                ui,
+                                Icon::Search,
+                                top_icon_col,
+                                light_top,
+                                "Hızlı Arama (Ctrl+K)",
+                            );
+                            right_min_x = right_min_x.min(r_s.rect.min.x);
+                            if r_s.clicked() {
+                                self.command_palette_open = true;
+                                self.command_query.clear();
+                                self.command_selected = 0;
+                            }
+                        }
+
+                        let rem = right_min_x - left_end_x - 14.0;
                         let upd_count = self.total_update_count();
-                        if upd_count > 0 && rem >= 120.0 {
+                        if upd_count > 0 && rem >= 116.0 {
                             ui.add_space(4.0);
                             let lbl = format!("{} Güncelleme", upd_count);
                             let btn = egui::Button::new(
@@ -723,12 +905,15 @@ impl AnvilForgeApp {
                                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
                             if r.clicked() {
-                                self.active_tab = NavTab::Apps;
+                                if self.pending_app_update_count() > 0 {
+                                    self.active_tab = NavTab::Apps;
+                                } else {
+                                    self.active_tab = NavTab::Settings;
+                                }
                             }
                         }
                     });
 
-                    // Boş çubuk alanında sürükle / çift tıkla ekranı kapla
                     let drag_top = if is_maximized {
                         bar_rect.min.y
                     } else {
@@ -757,7 +942,14 @@ impl AnvilForgeApp {
             });
     }
 
-    fn draw_sidebar(&mut self, ctx: &egui::Context, pal: &ForgePalette, width: f32) {
+    fn draw_sidebar(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &ForgePalette,
+        width: f32,
+        icon_rail: bool,
+    ) {
+        let pad_x = if icon_rail { 6 } else { 10 };
         egui::SidePanel::left("anvilforge_sidebar")
             .exact_width(width)
             .resizable(false)
@@ -765,7 +957,7 @@ impl AnvilForgeApp {
                 Frame::new()
                     .fill(pal.sidebar_bg)
                     .stroke(Stroke::new(1.0_f32, pal.divider))
-                    .inner_margin(Margin::symmetric(10, 14)),
+                    .inner_margin(Margin::symmetric(pad_x, 12)),
             )
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
@@ -776,50 +968,84 @@ impl AnvilForgeApp {
                     for &tab in NavTab::ALL {
                         let selected = self.active_tab == tab;
                         let badge = match tab {
-                            NavTab::Apps if upd_cnt > 0 => Some((upd_cnt.to_string(), pal.accent)),
+                            NavTab::Apps if upd_cnt > 0 => {
+                                Some((upd_cnt.to_string(), pal.accent, Color32::WHITE))
+                            }
                             NavTab::Recent if recent_cnt > 0 => {
-                                Some((recent_cnt.to_string(), pal.border))
+                                // Açık/Beyaz ve Koyu tüm temalarda yüksek kontrastlı rozet
+                                Some((recent_cnt.to_string(), pal.divider, pal.text_primary))
                             }
                             _ => None,
                         };
-                        if sidebar_nav_item(ui, pal, tab.icon(), tab.label_tr(), selected, badge)
-                            .clicked()
+                        if sidebar_nav_item(
+                            ui,
+                            pal,
+                            tab.icon(),
+                            tab.label_tr(),
+                            selected,
+                            badge,
+                            icon_rail,
+                        )
+                        .clicked()
                         {
                             self.active_tab = tab;
                         }
                     }
                 });
 
-                // Alt bilgi çubuğu (RAM + hızlı dosya aç)
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.add_space(2.0);
-                    Frame::new()
-                        .fill(pal.card_bg)
-                        .stroke(Stroke::new(1.0_f32, pal.border))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                let (dot_r, _) =
-                                    ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                                ui.painter()
-                                    .circle_filled(dot_r.center(), 3.2, pal.grid_green_bright);
-                                ui.label(
-                                    egui::RichText::new(format!("RAM: {:.0} MB", self.ram_mb))
-                                        .font(bold_font(11.0))
-                                        .color(pal.text_primary),
+                    if icon_rail {
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::new(42.0, 28.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(r, CornerRadius::same(6), pal.card_bg);
+                        ui.painter().rect_stroke(
+                            r,
+                            CornerRadius::same(6),
+                            Stroke::new(1.0_f32, pal.border),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter()
+                            .circle_filled(r.center(), 4.0, pal.grid_green_bright);
+                        resp.on_hover_text(format!(
+                            "Anvil Forge v{}\nRAM: {:.0} MB\nTema: {}",
+                            CURRENT_VERSION,
+                            self.ram_mb,
+                            self.settings.theme.short_label_tr()
+                        ));
+                    } else {
+                        Frame::new()
+                            .fill(pal.card_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let (dot_r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                                    ui.painter()
+                                        .circle_filled(dot_r.center(), 3.2, pal.grid_green_bright);
+                                    ui.label(
+                                        egui::RichText::new(format!("RAM: {:.0} MB", self.ram_mb))
+                                            .font(bold_font(11.0))
+                                            .color(pal.text_primary),
+                                    );
+                                });
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "Tema: {}",
+                                            self.settings.theme.short_label_tr()
+                                        ))
+                                        .font(regular_font(10.5))
+                                        .color(pal.text_muted),
+                                    )
+                                    .truncate(),
                                 );
                             });
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Tema: {}",
-                                    self.settings.theme.short_label_tr()
-                                ))
-                                .font(regular_font(10.5))
-                                .color(pal.text_muted),
-                            );
-                        });
+                    }
                 });
             });
     }
@@ -850,79 +1076,156 @@ impl AnvilForgeApp {
                 pal.text_primary,
             )
         };
+        let mut close_clicked = false;
         Frame::new()
             .fill(bg)
             .stroke(Stroke::new(1.0_f32, border))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(12, 7))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(msg).font(regular_font(11.5)).color(fg));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("×").clicked() {
-                            self.status_banner = None;
-                        }
+                let inner_w = ui.available_width().max(180.0);
+                ui.set_width(inner_w);
+                // Önce sağdaki × düğmesini ayır ki uzun metin asla × üzerine binmesin!
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let close_btn = ui.add(
+                        egui::Button::new(
+                            egui::RichText::new("×").font(bold_font(13.0)).color(fg),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .min_size(Vec2::splat(22.0)),
+                    );
+                    if close_btn.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if close_btn.clicked() {
+                        close_clicked = true;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(msg).font(regular_font(11.5)).color(fg),
+                            )
+                            .wrap(),
+                        );
                     });
                 });
             });
+        if close_clicked {
+            self.status_banner = None;
+        }
     }
 
     fn draw_home_view(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: &ForgePalette) {
-        // 1. Hero Başlık & Hızlı Eylemler
-        ui.horizontal_wrapped(|ui| {
-            ui.vertical(|ui| {
-                ui.label(
-                    egui::RichText::new("Anvil Forge")
-                        .font(bold_font(22.0))
-                        .color(pal.text_primary),
-                );
-                ui.label(
-                    egui::RichText::new(
-                        "Tüm Anvil uygulamalarını tek yerden başlatın, güncelleyin ve dosyalarınıza anında ulaşın.",
+        let avail_w = ui.available_width().max(240.0);
+        let (inst_cnt, total_cnt) = self.installed_available_count();
+        let upd_cnt = self.total_update_count();
+
+        // 1. Hero & Hızlı Başlat Kartı
+        Frame::new()
+            .fill(pal.card_bg)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(16, 14))
+            .show(ui, |ui| {
+                ui.set_width((avail_w - 32.0).max(200.0));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                    ui.label(
+                        egui::RichText::new("Anvil Forge")
+                            .font(bold_font(20.0))
+                            .color(pal.text_primary),
+                    );
+                    paint_badge(
+                        ui,
+                        &format!("{}/{} Kurulu", inst_cnt, total_cnt),
+                        if pal.dark {
+                            Color32::from_rgb(24, 52, 38)
+                        } else {
+                            Color32::from_rgb(228, 246, 235)
+                        },
+                        if pal.dark {
+                            pal.grid_green_bright
+                        } else {
+                            pal.grid_green
+                        },
+                    );
+                    if upd_cnt > 0 {
+                        paint_badge(
+                            ui,
+                            &format!("{} Güncelleme Hazır", upd_cnt),
+                            pal.accent,
+                            Color32::WHITE,
+                        );
+                    } else {
+                        paint_badge(ui, "Güncel", pal.sidebar_bg, pal.text_muted);
+                    }
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "Uygulamalarınızı tek yerden başlatın, güncelleyin veya dosya sürükleyip bırakarak anında açın.",
+                        )
+                        .font(regular_font(11.5))
+                        .color(pal.text_muted),
                     )
-                    .font(regular_font(12.0))
-                    .color(pal.text_muted),
+                    .wrap(),
                 );
+                ui.add_space(12.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    if fluent_primary_btn_colored(ui, pal.grid_green, "+ Yeni Tablo", 112.0)
+                        .clicked()
+                    {
+                        self.launch_app_by_id(ctx, AppId::AnvilGrid, None);
+                    }
+                    if fluent_primary_btn_colored(ui, pal.write_blue, "+ Yeni Belge", 112.0)
+                        .clicked()
+                    {
+                        self.launch_app_by_id(ctx, AppId::AnvilWrite, None);
+                    }
+                    if fluent_secondary_btn(ui, pal, "Dosya Aç...", 98.0).clicked() {
+                        self.open_any_file_dialog(ctx);
+                    }
+                    if upd_cnt > 0 {
+                        let busy = self.is_any_install_busy();
+                        ui.add_enabled_ui(!busy, |ui| {
+                            let lbl = if busy {
+                                "Güncelleniyor...".to_string()
+                            } else {
+                                format!("Tümünü Güncelle ({})", upd_cnt)
+                            };
+                            if fluent_primary_btn_colored(ui, pal.accent, &lbl, 142.0).clicked() {
+                                self.update_all_available(ctx);
+                            }
+                        });
+                    }
+                });
             });
-        });
-
-        ui.add_space(12.0);
-
-        // Hızlı Oluştur & Dosya Aç şeridi
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            if fluent_primary_btn_colored(ui, pal.grid_green, "+ Yeni Tablo", 118.0).clicked() {
-                self.launch_app_by_id(ctx, AppId::AnvilGrid, None);
-            }
-            if fluent_primary_btn_colored(ui, pal.write_blue, "+ Yeni Belge", 118.0).clicked() {
-                self.launch_app_by_id(ctx, AppId::AnvilWrite, None);
-            }
-            if fluent_secondary_btn(ui, pal, "Dosya Aç...", 104.0).clicked() {
-                self.open_any_file_dialog(ctx);
-            }
-            let upd = self.total_update_count();
-            if upd > 0 {
-                let lbl = format!("Tümünü Güncelle ({})", upd);
-                if fluent_primary_btn_colored(ui, pal.accent, &lbl, 146.0).clicked() {
-                    self.update_all_available(ctx);
-                }
-            }
-        });
 
         ui.add_space(18.0);
 
-        // 2. 3'lü Uygulama Kartları (responsive genişlik)
+        // 2. Duyarlı Uygulama Kartları (3 / 2 / 1 sütun, sıfır çakışma, eşit yükseklik)
         ui.label(
             egui::RichText::new("Uygulamalar")
-                .font(bold_font(14.0))
+                .font(bold_font(13.5))
                 .color(pal.text_primary),
         );
         ui.add_space(8.0);
 
-        let avail_w = ui.available_width().max(520.0);
-        let cols = if avail_w >= 760.0 { 3 } else if avail_w >= 500.0 { 2 } else { 1 };
         let gap = 12.0_f32;
-        let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let grid_w = avail_w;
+        let cols: usize = if grid_w >= 860.0 {
+            3
+        } else if grid_w >= 560.0 {
+            2
+        } else {
+            1
+        };
+        let card_w = ((grid_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let card_h: f32 = if cols == 1 { 168.0 } else { 204.0 };
 
         let mut action_launch: Option<AppId> = None;
         let mut action_install: Option<UpdateTarget> = None;
@@ -930,18 +1233,20 @@ impl AnvilForgeApp {
 
         let entries_snapshot: Vec<AppEntry> = self.apps.clone();
         for chunk in entries_snapshot.chunks(cols) {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(gap, 0.0);
                 for entry in chunk {
-                    self.draw_app_card(
+                    let r = self.draw_app_card(
                         ui,
                         pal,
                         entry,
                         card_w,
+                        card_h,
                         &mut action_launch,
                         &mut action_install,
                         &mut action_open_dir,
                     );
+                    self.last_card_rects.push(r);
                 }
             });
             ui.add_space(gap);
@@ -959,15 +1264,22 @@ impl AnvilForgeApp {
             }
         }
 
-        ui.add_space(12.0);
+        ui.add_space(8.0);
 
         // 3. Birleşik Son Dosyalar Önizlemesi
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new("Son Dosyalar")
-                    .font(bold_font(14.0))
+                    .font(bold_font(13.5))
                     .color(pal.text_primary),
             );
+            if !self.recent_files.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!("({})", self.recent_files.len()))
+                        .font(regular_font(11.5))
+                        .color(pal.text_muted),
+                );
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let link = ui.add(
                     egui::Label::new(
@@ -988,7 +1300,7 @@ impl AnvilForgeApp {
         ui.add_space(6.0);
 
         let top_recent: Vec<RecentFileEntry> = self.recent_files.iter().take(6).cloned().collect();
-        self.draw_recent_list(ui, ctx, pal, &top_recent, true);
+        self.draw_recent_list(ui, ctx, pal, &top_recent);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -998,324 +1310,440 @@ impl AnvilForgeApp {
         pal: &ForgePalette,
         entry: &AppEntry,
         width: f32,
+        height: f32,
         action_launch: &mut Option<AppId>,
         action_install: &mut Option<UpdateTarget>,
         action_open_dir: &mut Option<PathBuf>,
-    ) {
+    ) -> Rect {
         let (brand, brand_bright) = match entry.id {
             AppId::AnvilGrid => (pal.grid_green, pal.grid_green_bright),
             AppId::AnvilWrite => (pal.write_blue, pal.write_blue_bright),
             AppId::AnvilPress => (pal.press_violet, pal.press_violet_bright),
         };
 
-        let frame = Frame::new()
-            .fill(pal.card_bg)
-            .stroke(Stroke::new(
-                1.0_f32,
-                if entry.has_update() {
-                    pal.accent_bright
-                } else {
-                    pal.border
-                },
-            ))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(14));
-
-        frame.show(ui, |ui| {
-            ui.set_width((width - 28.0).max(180.0));
-            ui.set_min_height(166.0);
-
-            // Üst satır: PNG simge + Ad + Alt başlık
-            ui.horizontal(|ui| {
-                if let Some(tex) = self.app_textures.get(&entry.id) {
-                    ui.image((tex.id(), Vec2::splat(48.0)));
-                }
-                ui.add_space(4.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new(entry.id.name())
-                            .font(bold_font(15.0))
-                            .color(pal.text_primary),
-                    );
-                    ui.label(
-                        egui::RichText::new(entry.id.tagline_tr())
-                            .font(regular_font(11.0))
-                            .color(pal.text_muted),
-                    );
-                });
-            });
-
-            ui.add_space(8.0);
-
-            // Durum rozeti
-            let badge_text = entry.status_badge_tr();
-            let (badge_bg, badge_fg) = if entry.id.is_coming_soon() {
-                (
-                    if pal.dark {
-                        Color32::from_rgb(50, 34, 80)
-                    } else {
-                        Color32::from_rgb(243, 232, 255)
-                    },
-                    brand_bright,
-                )
-            } else if entry.has_update() {
-                (pal.accent, Color32::WHITE)
-            } else if entry.installed.is_some() {
-                (
-                    if pal.dark {
-                        Color32::from_rgb(24, 52, 38)
-                    } else {
-                        Color32::from_rgb(228, 246, 235)
-                    },
-                    if pal.dark {
-                        pal.grid_green_bright
-                    } else {
-                        pal.grid_green
-                    },
+        // Sabit boyutlu kart kutusu: `scope_builder` üst yatay imleci ASLA bozmaz!
+        let (card_rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+        let hovered = ui.rect_contains_pointer(card_rect);
+        let fill = if hovered {
+            if pal.dark {
+                Color32::from_rgb(
+                    pal.card_bg.r().saturating_add(6),
+                    pal.card_bg.g().saturating_add(6),
+                    pal.card_bg.b().saturating_add(7),
                 )
             } else {
-                (pal.sidebar_bg, pal.text_muted)
-            };
-            paint_badge(ui, &badge_text, badge_bg, badge_fg);
+                Color32::from_rgb(252, 253, 255)
+            }
+        } else {
+            pal.card_bg
+        };
+        let border_col = if entry.has_update() {
+            pal.accent_bright
+        } else if hovered && !entry.id.is_coming_soon() {
+            brand_bright
+        } else {
+            pal.border
+        };
+        ui.painter()
+            .rect_filled(card_rect, CornerRadius::same(10), fill);
+        ui.painter().rect_stroke(
+            card_rect,
+            CornerRadius::same(10),
+            Stroke::new(1.0_f32, border_col),
+            egui::StrokeKind::Inside,
+        );
 
-            ui.add_space(8.0);
+        let inner = card_rect.shrink(14.0);
+        let header_h = 46.0_f32;
+        let footer_h = 32.0_f32;
 
-            ui.label(
-                egui::RichText::new(entry.id.description_tr())
-                    .font(regular_font(11.2))
-                    .color(pal.text_muted),
+        // Üst blok: PNG simge + Ad + Alt başlık
+        let header_rect = Rect::from_min_size(inner.min, Vec2::new(inner.width(), header_h));
+        let icon_rect = Rect::from_min_size(header_rect.min, Vec2::splat(44.0));
+        if let Some(tex) = self.app_textures.get(&entry.id) {
+            ui.painter().image(
+                tex.id(),
+                icon_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
             );
+        }
+        let text_x = icon_rect.max.x + 10.0;
+        let text_clip = ui.painter().with_clip_rect(Rect::from_min_max(
+            Pos2::new(text_x, header_rect.min.y),
+            Pos2::new(header_rect.max.x, header_rect.max.y),
+        ));
+        text_clip.text(
+            Pos2::new(text_x, header_rect.min.y + 13.0),
+            Align2::LEFT_CENTER,
+            entry.id.name(),
+            bold_font(15.0),
+            pal.text_primary,
+        );
+        text_clip.text(
+            Pos2::new(text_x, header_rect.min.y + 32.0),
+            Align2::LEFT_CENTER,
+            entry.id.tagline_tr(),
+            regular_font(10.8),
+            pal.text_muted,
+        );
 
-            ui.add_space(12.0);
+        // Orta blok: Durum rozeti + tam görünür açıklama (`scope_builder` üst imleci etkilemez!)
+        let mid_rect = Rect::from_min_max(
+            Pos2::new(inner.min.x, header_rect.max.y + 6.0),
+            Pos2::new(inner.max.x, inner.max.y - footer_h - 6.0),
+        );
+        let mut mid_child = ui.new_child(egui::UiBuilder::new().max_rect(mid_rect));
+        mid_child.set_clip_rect(mid_rect);
+        let badge_text = entry.status_badge_tr();
+        let (badge_bg, badge_fg) = if entry.id.is_coming_soon() {
+            (
+                if pal.dark {
+                    Color32::from_rgb(50, 34, 80)
+                } else {
+                    Color32::from_rgb(243, 232, 255)
+                },
+                brand_bright,
+            )
+        } else if entry.has_update() {
+            (pal.accent, Color32::WHITE)
+        } else if entry.installed.is_some() {
+            (
+                if pal.dark {
+                    Color32::from_rgb(24, 52, 38)
+                } else {
+                    Color32::from_rgb(228, 246, 235)
+                },
+                if pal.dark {
+                    pal.grid_green_bright
+                } else {
+                    pal.grid_green
+                },
+            )
+        } else {
+            (pal.sidebar_bg, pal.text_muted)
+        };
+        paint_badge(&mut mid_child, &badge_text, badge_bg, badge_fg);
+        mid_child.add_space(6.0);
+        mid_child.add(
+            egui::Label::new(
+                egui::RichText::new(entry.id.description_tr())
+                    .font(regular_font(11.0))
+                    .color(pal.text_muted),
+            )
+            .wrap(),
+        );
 
-            // Alt eylem düğmeleri
-            ui.horizontal(|ui| {
-                if entry.id.is_coming_soon() {
-                    ui.add_enabled_ui(false, |ui| {
-                        let _ = fluent_secondary_btn(ui, pal, "Yakında", 86.0);
-                    });
-                } else if entry.busy_status.is_some() {
-                    ui.add_enabled_ui(false, |ui| {
-                        let _ = fluent_secondary_btn(ui, pal, "İşleniyor...", 96.0);
-                    });
-                } else if let Some(ref inst) = entry.installed {
-                    if fluent_primary_btn_colored(ui, brand, "Aç", 76.0).clicked() {
-                        *action_launch = Some(entry.id);
-                    }
-                    if entry.has_update() {
-                        if fluent_primary_btn_colored(ui, pal.accent, "Güncelle", 84.0).clicked() {
-                            *action_install = Some(UpdateTarget::App(entry.id));
-                        }
-                    }
-                    if let Some(dir) = inst.exe_path.parent() {
-                        let (fr, fresp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-                        if fresp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            ui.painter()
-                                .rect_filled(fr, CornerRadius::same(6), pal.btn_hover_bg);
-                        }
-                        paint_icon(ui.painter(), fr.shrink(7.0), Icon::Folder, pal.icon_stroke);
-                        if fresp.on_hover_text("Kurulum klasörünü aç").clicked() {
-                            *action_open_dir = Some(dir.to_path_buf());
-                        }
-                    }
-                } else if fluent_primary_btn_colored(ui, brand, "Kur", 86.0).clicked() {
+        // Alt sabit eylem şeridi (`new_child` üst imleci bozmaz!)
+        let footer_rect = Rect::from_min_max(
+            Pos2::new(inner.min.x, inner.max.y - footer_h),
+            inner.max,
+        );
+        let mut foot_child = ui.new_child(egui::UiBuilder::new().max_rect(footer_rect));
+        foot_child.set_clip_rect(footer_rect);
+        foot_child.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if entry.id.is_coming_soon() {
+                ui.add_enabled_ui(false, |ui| {
+                    let _ = fluent_secondary_btn(ui, pal, "Yakında", 84.0);
+                });
+            } else if entry.busy_status.is_some() {
+                ui.add_enabled_ui(false, |ui| {
+                    let _ = fluent_secondary_btn(ui, pal, "İşleniyor...", 94.0);
+                });
+            } else if let Some(ref inst) = entry.installed {
+                if fluent_primary_btn_colored(ui, brand, "Aç", 72.0).clicked() {
+                    *action_launch = Some(entry.id);
+                }
+                if entry.has_update()
+                    && fluent_primary_btn_colored(ui, pal.accent, "Güncelle", 80.0).clicked()
+                {
                     *action_install = Some(UpdateTarget::App(entry.id));
                 }
-            });
+                if let Some(dir) = inst.exe_path.parent() {
+                    let (fr, fresp) =
+                        ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                    if fresp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        ui.painter()
+                            .rect_filled(fr, CornerRadius::same(6), pal.btn_hover_bg);
+                    }
+                    paint_icon(ui.painter(), fr.shrink(7.0), Icon::Folder, pal.icon_stroke);
+                    if fresp.on_hover_text("Kurulum klasörünü aç").clicked() {
+                        *action_open_dir = Some(dir.to_path_buf());
+                    }
+                }
+            } else if fluent_primary_btn_colored(ui, brand, "Kur", 82.0).clicked() {
+                *action_install = Some(UpdateTarget::App(entry.id));
+            }
         });
+
+        card_rect
     }
 
     fn draw_apps_view(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: &ForgePalette) {
-        ui.horizontal(|ui| {
+        let avail_w = ui.available_width().max(240.0);
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new("Uygulama ve Sürüm Yöneticisi")
                     .font(bold_font(18.0))
                     .color(pal.text_primary),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if fluent_secondary_btn(ui, pal, "Yenile (F5)", 96.0).clicked() {
-                    self.refresh_local_state();
-                    self.trigger_update_check(ctx);
-                }
-                let upd = self.total_update_count();
-                if upd > 0 {
-                    let lbl = format!("Tümünü Güncelle ({})", upd);
-                    if fluent_primary_btn_colored(ui, pal.accent, &lbl, 146.0).clicked() {
+            ui.add_space(8.0);
+            if fluent_secondary_btn(ui, pal, "Yenile (F5)", 94.0).clicked() {
+                self.refresh_local_state();
+                self.trigger_update_check(ctx);
+            }
+            let upd = self.total_update_count();
+            if upd > 0 {
+                let busy = self.is_any_install_busy();
+                ui.add_enabled_ui(!busy, |ui| {
+                    let lbl = if busy {
+                        "Güncelleniyor...".to_string()
+                    } else {
+                        format!("Tümünü Güncelle ({})", upd)
+                    };
+                    if fluent_primary_btn_colored(ui, pal.accent, &lbl, 144.0).clicked() {
                         self.update_all_available(ctx);
                     }
-                }
-            });
+                });
+            }
         });
-        ui.label(
-            egui::RichText::new(
-                "Kurulu uygulamaları otomatik algılar, GitHub Releases üzerinden kota sınırı olmadan kurar ve günceller.",
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(
+                    "Kurulu uygulamaları otomatik algılar, GitHub Releases üzerinden kota sınırı olmadan kurar ve günceller.",
+                )
+                .font(regular_font(11.5))
+                .color(pal.text_muted),
             )
-            .font(regular_font(11.5))
-            .color(pal.text_muted),
+            .wrap(),
         );
         ui.add_space(14.0);
 
         let snapshot: Vec<AppEntry> = self.apps.clone();
+        let any_busy = self.is_any_install_busy();
         for entry in &snapshot {
             let (brand, _) = match entry.id {
                 AppId::AnvilGrid => (pal.grid_green, pal.grid_green_bright),
                 AppId::AnvilWrite => (pal.write_blue, pal.write_blue_bright),
                 AppId::AnvilPress => (pal.press_violet, pal.press_violet_bright),
             };
-            Frame::new()
+            let card_resp = Frame::new()
                 .fill(pal.card_bg)
-                .stroke(Stroke::new(1.0_f32, pal.border))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if entry.has_update() {
+                        pal.accent_bright
+                    } else {
+                        pal.border
+                    },
+                ))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::same(16))
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_top(|ui| {
+                    let inner_w = (avail_w - 34.0).max(200.0);
+                    ui.set_width(inner_w);
+
+                    ui.horizontal(|ui| {
                         if let Some(tex) = self.app_textures.get(&entry.id) {
-                            ui.image((tex.id(), Vec2::splat(56.0)));
+                            ui.image((tex.id(), Vec2::splat(48.0)));
                         }
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         ui.vertical(|ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     egui::RichText::new(entry.id.name())
-                                        .font(bold_font(16.0))
+                                        .font(bold_font(15.5))
                                         .color(pal.text_primary),
                                 );
                                 paint_badge(
                                     ui,
                                     &entry.status_badge_tr(),
-                                    if entry.has_update() { pal.accent } else { pal.sidebar_bg },
-                                    if entry.has_update() { Color32::WHITE } else { pal.text_primary },
+                                    if entry.has_update() {
+                                        pal.accent
+                                    } else {
+                                        pal.sidebar_bg
+                                    },
+                                    if entry.has_update() {
+                                        Color32::WHITE
+                                    } else {
+                                        pal.text_primary
+                                    },
                                 );
                             });
-                            ui.label(
-                                egui::RichText::new(entry.id.description_tr())
-                                    .font(regular_font(11.5))
-                                    .color(pal.text_muted),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(entry.id.tagline_tr())
+                                        .font(regular_font(11.2))
+                                        .color(pal.text_muted),
+                                )
+                                .wrap(),
                             );
-                            ui.add_space(4.0);
-                            let path_txt = match &entry.installed {
-                                Some(inst) => format!("Kurulum yolu: {}", inst.exe_path.display()),
-                                None if entry.id.is_coming_soon() => {
-                                    "Durum: Geliştirme planında".to_string()
-                                }
-                                None => "Kurulum yolu: Bulunamadı (GitHub Releases'tan tek tıkla kurulabilir)".to_string(),
-                            };
-                            ui.label(
-                                egui::RichText::new(path_txt)
-                                    .font(regular_font(10.8))
-                                    .color(pal.text_muted),
-                            );
-                            let exts = entry
-                                .id
-                                .supported_extensions()
-                                .iter()
-                                .map(|e| format!(".{}", e))
-                                .collect::<Vec<_>>()
-                                .join("  ");
-                            ui.label(
-                                egui::RichText::new(format!("Formatlar: {}", exts))
-                                    .font(regular_font(10.5))
-                                    .color(pal.text_muted),
-                            );
-
-                            ui.add_space(10.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if entry.id.is_coming_soon() {
-                                    ui.add_enabled_ui(false, |ui| {
-                                        let _ = fluent_secondary_btn(ui, pal, "Yakında", 86.0);
-                                    });
-                                } else {
-                                    if entry.installed.is_some()
-                                        && fluent_primary_btn_colored(ui, brand, "Aç", 78.0)
-                                            .clicked()
-                                    {
-                                        self.launch_app_by_id(ctx, entry.id, None);
-                                    }
-                                    if entry.has_update()
-                                        && fluent_primary_btn_colored(ui, pal.accent, "Güncelle", 92.0)
-                                            .clicked()
-                                    {
-                                        self.start_install_or_update(ctx, UpdateTarget::App(entry.id));
-                                    } else if entry.installed.is_none()
-                                        && fluent_primary_btn_colored(ui, brand, "GitHub'dan Kur", 118.0)
-                                            .clicked()
-                                    {
-                                        self.start_install_or_update(ctx, UpdateTarget::App(entry.id));
-                                    }
-                                    if fluent_secondary_btn(ui, pal, "Özel Yol Seç...", 114.0)
-                                        .clicked()
-                                    {
-                                        if let Some(p) = rfd::FileDialog::new()
-                                            .set_title(format!("{} çalıştırılabilir dosyasını seçin", entry.id.name()))
-                                            .add_filter("Uygulama (*.exe)", &["exe"])
-                                            .pick_file()
-                                        {
-                                            self.settings.custom_app_paths.insert(entry.id, p);
-                                            self.settings.save();
-                                            self.refresh_local_state();
-                                        }
-                                    }
-                                    if let Some(ref inst) = entry.installed {
-                                        if let Some(dir) = inst.exe_path.parent() {
-                                            if fluent_secondary_btn(ui, pal, "Klasörü Aç", 94.0)
-                                                .clicked()
-                                            {
-                                                let _ = open_folder(dir);
-                                            }
-                                        }
-                                    }
-                                    if let Some(ref url) = entry.latest_html_url {
-                                        if fluent_secondary_btn(ui, pal, "Sürüm Notları", 104.0)
-                                            .clicked()
-                                        {
-                                            let _ = open_external_url(url);
-                                        }
-                                    }
-                                }
-                            });
                         });
                     });
+
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(entry.id.description_tr())
+                                .font(regular_font(11.3))
+                                .color(pal.text_muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+
+                    let path_txt = match &entry.installed {
+                        Some(inst) => format!("Kurulum yolu: {}", inst.exe_path.display()),
+                        None if entry.id.is_coming_soon() => {
+                            "Durum: Geliştirme planında".to_string()
+                        }
+                        None => {
+                            "Kurulum yolu: Bulunamadı (GitHub Releases'tan tek tıkla kurulabilir)"
+                                .to_string()
+                        }
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(path_txt)
+                                .font(regular_font(10.6))
+                                .color(pal.text_muted),
+                        )
+                        .truncate(),
+                    );
+
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        for ext in entry.id.supported_extensions() {
+                            paint_badge(ui, &format!(".{}", ext), pal.sidebar_bg, pal.text_muted);
+                        }
+                    });
+
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        if entry.id.is_coming_soon() {
+                            ui.add_enabled_ui(false, |ui| {
+                                let _ = fluent_secondary_btn(ui, pal, "Yakında", 86.0);
+                            });
+                        } else {
+                            if entry.installed.is_some()
+                                && fluent_primary_btn_colored(ui, brand, "Aç", 76.0).clicked()
+                            {
+                                self.launch_app_by_id(ctx, entry.id, None);
+                            }
+                            ui.add_enabled_ui(!any_busy && entry.busy_status.is_none(), |ui| {
+                                if entry.has_update()
+                                    && fluent_primary_btn_colored(ui, pal.accent, "Güncelle", 90.0)
+                                        .clicked()
+                                {
+                                    self.start_install_or_update(ctx, UpdateTarget::App(entry.id));
+                                } else if entry.installed.is_none()
+                                    && fluent_primary_btn_colored(
+                                        ui,
+                                        brand,
+                                        "GitHub'dan Kur",
+                                        114.0,
+                                    )
+                                    .clicked()
+                                {
+                                    self.start_install_or_update(ctx, UpdateTarget::App(entry.id));
+                                }
+                            });
+                            if fluent_secondary_btn(ui, pal, "Özel Yol Seç...", 110.0).clicked() {
+                                if let Some(p) = rfd::FileDialog::new()
+                                    .set_title(format!(
+                                        "{} çalıştırılabilir dosyasını seçin",
+                                        entry.id.name()
+                                    ))
+                                    .add_filter("Uygulama (*.exe)", &["exe"])
+                                    .pick_file()
+                                {
+                                    self.settings.custom_app_paths.insert(entry.id, p);
+                                    self.settings.save();
+                                    self.refresh_local_state();
+                                }
+                            }
+                            if self.settings.custom_app_paths.contains_key(&entry.id)
+                                && fluent_secondary_btn(ui, pal, "Yolu Sıfırla", 88.0).clicked()
+                            {
+                                self.settings.custom_app_paths.remove(&entry.id);
+                                self.settings.save();
+                                self.refresh_local_state();
+                            }
+                            if let Some(ref inst) = entry.installed {
+                                if let Some(dir) = inst.exe_path.parent() {
+                                    if fluent_secondary_btn(ui, pal, "Klasörü Aç", 90.0).clicked() {
+                                        if let Err(e) = open_folder(dir) {
+                                            self.status_banner = Some((e, true));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(ref url) = entry.latest_html_url {
+                                if fluent_secondary_btn(ui, pal, "Sürüm Notları", 100.0).clicked()
+                                {
+                                    if let Err(e) = open_external_url(url) {
+                                        self.status_banner = Some((e, true));
+                                    }
+                                }
+                            }
+                        }
+                    });
                 });
+            self.last_card_rects.push(card_resp.response.rect);
             ui.add_space(10.0);
         }
     }
 
     fn draw_recent_view(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: &ForgePalette) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new("Birleşik Son Dosyalar")
                     .font(bold_font(18.0))
                     .color(pal.text_primary),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if fluent_secondary_btn(ui, pal, "Dosya Aç...", 96.0).clicked() {
-                    self.open_any_file_dialog(ctx);
-                }
-                if fluent_secondary_btn(ui, pal, "Yenile", 76.0).clicked() {
-                    self.refresh_local_state();
-                }
-            });
+            ui.add_space(8.0);
+            if fluent_secondary_btn(ui, pal, "Dosya Aç...", 94.0).clicked() {
+                self.open_any_file_dialog(ctx);
+            }
+            if fluent_secondary_btn(ui, pal, "Yenile", 74.0).clicked() {
+                self.refresh_local_state();
+            }
         });
         ui.add_space(10.0);
 
+        let search_w = (ui.available_width() - 20.0).clamp(160.0, 260.0);
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.recent_search)
-                    .desired_width(240.0)
+                    .desired_width(search_w)
                     .hint_text("Dosya adı veya klasör ara..."),
             );
-            ui.add_space(6.0);
             for &flt in RecentFilter::ALL {
                 let active = self.recent_filter == flt;
                 let btn = egui::Button::new(
                     egui::RichText::new(flt.label_tr())
-                        .font(if active { bold_font(11.5) } else { regular_font(11.5) })
-                        .color(if active { Color32::WHITE } else { pal.text_primary }),
+                        .font(if active {
+                            bold_font(11.5)
+                        } else {
+                            regular_font(11.5)
+                        })
+                        .color(if active {
+                            Color32::WHITE
+                        } else {
+                            pal.text_primary
+                        }),
                 )
                 .fill(if active { pal.accent } else { pal.card_bg })
-                .stroke(Stroke::new(1.0_f32, if active { pal.accent } else { pal.border }))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if active { pal.accent } else { pal.border },
+                ))
                 .corner_radius(CornerRadius::same(14));
                 let r = ui.add(btn);
                 if r.hovered() {
@@ -1333,7 +1761,7 @@ impl AnvilForgeApp {
                 .into_iter()
                 .cloned()
                 .collect();
-        self.draw_recent_list(ui, ctx, pal, &filtered, false);
+        self.draw_recent_list(ui, ctx, pal, &filtered);
     }
 
     fn draw_recent_list(
@@ -1342,28 +1770,32 @@ impl AnvilForgeApp {
         ctx: &egui::Context,
         pal: &ForgePalette,
         entries: &[RecentFileEntry],
-        compact: bool,
     ) {
+        let avail_w = ui.available_width().max(240.0);
         if entries.is_empty() {
             Frame::new()
                 .fill(pal.card_bg)
                 .stroke(Stroke::new(1.0_f32, pal.border))
                 .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(20))
+                .inner_margin(Margin::same(18))
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                    ui.set_width((avail_w - 36.0).max(200.0));
                     ui.vertical_centered(|ui| {
                         ui.label(
                             egui::RichText::new("Henüz son dosya bulunamadı.")
                                 .font(bold_font(13.0))
                                 .color(pal.text_primary),
                         );
-                        ui.label(
-                            egui::RichText::new(
-                                "AnvilGrid veya AnvilWrite ile dosya açtığınızda ya da bu pencereye sürükleyip bıraktığınızda burada listelenir.",
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "AnvilGrid veya AnvilWrite ile dosya açtığınızda ya da bu pencereye sürükleyip bıraktığınızda burada görünür.",
+                                )
+                                .font(regular_font(11.2))
+                                .color(pal.text_muted),
                             )
-                            .font(regular_font(11.2))
-                            .color(pal.text_muted),
+                            .wrap(),
                         );
                     });
                 });
@@ -1378,134 +1810,184 @@ impl AnvilForgeApp {
             .fill(pal.card_bg)
             .stroke(Stroke::new(1.0_f32, pal.border))
             .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(8, 6))
+            .inner_margin(Margin::symmetric(6, 6))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                let row_w = (avail_w - 14.0).max(220.0);
+                ui.set_width(row_w);
+                ui.spacing_mut().item_spacing.y = 2.0;
+
                 for (idx, item) in entries.iter().enumerate() {
                     if idx > 0 {
                         let y = ui.cursor().min.y;
                         ui.painter().line_segment(
                             [
-                                Pos2::new(ui.max_rect().min.x + 8.0, y),
-                                Pos2::new(ui.max_rect().max.x - 8.0, y),
+                                Pos2::new(ui.cursor().min.x + 8.0, y),
+                                Pos2::new(ui.cursor().min.x + row_w - 8.0, y),
                             ],
                             Stroke::new(1.0_f32, pal.divider),
                         );
                     }
-                    let row_h = if compact { 42.0 } else { 46.0 };
-                    ui.horizontal_centered(|ui| {
-                        ui.set_min_height(row_h);
-                        let badge_col = match item.app {
-                            AppId::AnvilGrid => pal.grid_green,
-                            AppId::AnvilWrite => pal.write_blue,
-                            AppId::AnvilPress => pal.press_violet,
-                        };
-                        paint_badge(ui, item.app.short_badge(), badge_col, Color32::WHITE);
-                        ui.add_space(4.0);
 
-                        let main_w = (ui.available_width() - 160.0).max(140.0);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(main_w, row_h),
-                            egui::Layout::top_down(egui::Align::LEFT),
-                            |ui| {
-                                ui.add_space(4.0);
-                                let name_resp = ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&item.file_name)
-                                            .font(bold_font(12.2))
-                                            .color(if item.exists {
-                                                pal.text_primary
-                                            } else {
-                                                pal.text_muted
-                                            }),
-                                    )
-                                    .truncate()
-                                    .sense(Sense::click()),
-                                );
-                                if name_resp.hovered() && item.exists {
-                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                if name_resp.clicked() && item.exists {
-                                    open_target = Some(item.path.clone());
-                                }
-                                let sub = if item.exists {
-                                    item.folder_display.clone()
-                                } else {
-                                    format!("(Dosya taşındı veya silindi) • {}", item.folder_display)
-                                };
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(sub)
-                                            .font(regular_font(10.3))
-                                            .color(pal.text_muted),
-                                    )
-                                    .truncate(),
-                                );
-                            },
+                    let row_h = 46.0_f32;
+                    let (row_rect, row_resp) =
+                        ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+                    self.last_recent_row_rects.push(row_rect);
+
+                    let btn_sz = 26.0_f32;
+                    let btn_gap = 4.0_f32;
+                    let r_folder = Rect::from_center_size(
+                        Pos2::new(row_rect.max.x - 18.0, row_rect.center().y),
+                        Vec2::splat(btn_sz),
+                    );
+                    let r_pin = Rect::from_center_size(
+                        Pos2::new(r_folder.min.x - btn_gap - btn_sz * 0.5, row_rect.center().y),
+                        Vec2::splat(btn_sz),
+                    );
+                    let show_size = row_w >= 460.0;
+                    let controls_left = if show_size {
+                        r_pin.min.x - 62.0
+                    } else {
+                        r_pin.min.x - 8.0
+                    };
+
+                    let folder_resp = ui.interact(
+                        r_folder,
+                        Id::new(("recent_folder", idx, &item.file_name)),
+                        Sense::click(),
+                    );
+                    let pin_resp = ui.interact(
+                        r_pin,
+                        Id::new(("recent_pin", idx, &item.file_name)),
+                        Sense::click(),
+                    );
+
+                    let row_hovered =
+                        row_resp.hovered() || folder_resp.hovered() || pin_resp.hovered();
+                    if row_hovered {
+                        ui.painter()
+                            .rect_filled(row_rect, CornerRadius::same(6), pal.btn_hover_bg);
+                    }
+                    if (row_resp.hovered() && item.exists)
+                        || folder_resp.hovered()
+                        || pin_resp.hovered()
+                    {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+
+                    let badge_col = match item.app {
+                        AppId::AnvilGrid => pal.grid_green,
+                        AppId::AnvilWrite => pal.write_blue,
+                        AppId::AnvilPress => pal.press_violet,
+                    };
+                    let badge_r = Rect::from_center_size(
+                        Pos2::new(row_rect.min.x + 31.0, row_rect.center().y),
+                        Vec2::new(46.0, 21.0),
+                    );
+                    ui.painter()
+                        .rect_filled(badge_r, CornerRadius::same(10), badge_col);
+                    ui.painter().text(
+                        badge_r.center(),
+                        Align2::CENTER_CENTER,
+                        item.app.short_badge(),
+                        bold_font(10.2),
+                        Color32::WHITE,
+                    );
+
+                    let text_left = badge_r.max.x + 10.0;
+                    let text_right = controls_left.max(text_left + 40.0);
+                    let text_clip = ui.painter().with_clip_rect(Rect::from_min_max(
+                        Pos2::new(text_left, row_rect.min.y),
+                        Pos2::new(text_right, row_rect.max.y),
+                    ));
+                    let max_name_chars = ((text_right - text_left) / 7.2).max(10.0) as usize;
+                    let disp_name = truncate_ellipsis(&item.file_name, max_name_chars);
+                    text_clip.text(
+                        Pos2::new(text_left, row_rect.min.y + 15.0),
+                        Align2::LEFT_CENTER,
+                        disp_name,
+                        bold_font(12.2),
+                        if item.exists {
+                            pal.text_primary
+                        } else {
+                            pal.text_muted
+                        },
+                    );
+                    let sub_raw = if item.exists {
+                        item.folder_display.clone()
+                    } else {
+                        format!("(Dosya bulunamadı) • {}", item.folder_display)
+                    };
+                    let max_sub_chars = ((text_right - text_left) / 6.0).max(12.0) as usize;
+                    let disp_sub = truncate_ellipsis(&sub_raw, max_sub_chars);
+                    text_clip.text(
+                        Pos2::new(text_left, row_rect.min.y + 32.0),
+                        Align2::LEFT_CENTER,
+                        disp_sub,
+                        regular_font(10.3),
+                        pal.text_muted,
+                    );
+
+                    if show_size {
+                        ui.painter().text(
+                            Pos2::new(r_pin.min.x - 10.0, row_rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            item.size_display(),
+                            regular_font(10.5),
+                            pal.text_muted,
                         );
+                    }
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            // Gezginde göster
-                            let (rr, rresp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                            if rresp.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                ui.painter()
-                                    .rect_filled(rr, CornerRadius::same(5), pal.btn_hover_bg);
-                            }
-                            paint_icon(ui.painter(), rr.shrink(5.0), Icon::Folder, pal.icon_stroke);
-                            if rresp.on_hover_text("Klasörde Göster").clicked() {
-                                reveal_target = Some(item.path.clone());
-                            }
+                    if pin_resp.hovered() {
+                        ui.painter()
+                            .rect_filled(r_pin, CornerRadius::same(5), pal.card_bg);
+                    }
+                    paint_icon(
+                        ui.painter(),
+                        r_pin.shrink(5.0),
+                        if item.pinned { Icon::PinFilled } else { Icon::Pin },
+                        if item.pinned {
+                            pal.accent_bright
+                        } else {
+                            pal.text_muted
+                        },
+                    );
 
-                            // Sabitle / Kaldır
-                            let (pr, presp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                            if presp.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                ui.painter()
-                                    .rect_filled(pr, CornerRadius::same(5), pal.btn_hover_bg);
-                            }
-                            paint_icon(
-                                ui.painter(),
-                                pr.shrink(5.0),
-                                if item.pinned { Icon::PinFilled } else { Icon::Pin },
-                                if item.pinned { pal.accent_bright } else { pal.text_muted },
-                            );
-                            if presp
-                                .on_hover_text(if item.pinned {
-                                    "Sabitlemeyi Kaldır"
-                                } else {
-                                    "Üste Sabitle"
-                                })
-                                .clicked()
-                            {
-                                pin_target = Some(item.path.clone());
-                            }
+                    if folder_resp.hovered() {
+                        ui.painter()
+                            .rect_filled(r_folder, CornerRadius::same(5), pal.card_bg);
+                    }
+                    paint_icon(
+                        ui.painter(),
+                        r_folder.shrink(5.0),
+                        Icon::Folder,
+                        pal.icon_stroke,
+                    );
 
-                            // Aç düğmesi
-                            if item.exists {
-                                let (or, oresp) =
-                                    ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                                if oresp.hovered() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    ui.painter()
-                                        .rect_filled(or, CornerRadius::same(5), pal.btn_hover_bg);
-                                }
-                                paint_icon(ui.painter(), or.shrink(6.0), Icon::Play, badge_col);
-                                if oresp
-                                    .on_hover_text(format!("{} ile Aç", item.app.name()))
-                                    .clicked()
-                                {
-                                    open_target = Some(item.path.clone());
-                                }
-                            }
+                    let pin_clicked = pin_resp
+                        .on_hover_text(if item.pinned {
+                            "Sabitlemeyi Kaldır"
+                        } else {
+                            "Üste Sabitle"
+                        })
+                        .clicked();
+                    let folder_clicked = folder_resp.on_hover_text("Klasörde Göster").clicked();
 
-                            ui.label(
-                                egui::RichText::new(item.size_display())
-                                    .font(regular_font(10.5))
-                                    .color(pal.text_muted),
-                            );
-                        });
-                    });
+                    let row_tip = if item.exists {
+                        format!(
+                            "{}\n{} ile açmak için tıklayın",
+                            item.path.display(),
+                            item.app.name()
+                        )
+                    } else {
+                        format!("{}\nBu dosya taşınmış veya silinmiş.", item.path.display())
+                    };
+                    if pin_clicked {
+                        pin_target = Some(item.path.clone());
+                    } else if folder_clicked {
+                        reveal_target = Some(item.path.clone());
+                    } else if row_resp.on_hover_text(row_tip).clicked() && item.exists {
+                        open_target = Some(item.path.clone());
+                    }
                 }
             });
 
@@ -1524,6 +2006,7 @@ impl AnvilForgeApp {
     }
 
     fn draw_settings_view(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: &ForgePalette) {
+        let avail_w = ui.available_width().max(240.0);
         ui.label(
             egui::RichText::new("Ayarlar ve Tema Eşitleme")
                 .font(bold_font(18.0))
@@ -1531,131 +2014,156 @@ impl AnvilForgeApp {
         );
         ui.add_space(10.0);
 
-        // 1. 5 Ortak Tema Kartı
+        // 1. 5 Ortak Tema Kartı (geniş ekranda 2 sütun >= 760px, dar ekranda 1 sütun — sıfır kırpılma!)
         Frame::new()
             .fill(pal.card_bg)
             .stroke(Stroke::new(1.0_f32, pal.border))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                let inner_w = (avail_w - 34.0).max(200.0);
+                ui.set_width(inner_w);
                 ui.label(
                     egui::RichText::new("Arayüz Teması (Anvil Forge · AnvilGrid · AnvilWrite)")
                         .font(bold_font(13.5))
                         .color(pal.text_primary),
                 );
-                ui.add_space(6.0);
+                ui.add_space(8.0);
+
+                let cols = if inner_w >= 760.0 { 2 } else { 1 };
+                let gap = 8.0_f32;
+                let card_w = ((inner_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
 
                 let mut picked_theme: Option<ThemeMode> = None;
-                for &mode in ThemeMode::ALL {
-                    let selected = self.settings.theme == mode;
-                    let prev = ForgePalette::for_mode(mode);
-                    let card_w = (ui.available_width() - 4.0).max(280.0);
-                    let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(card_w, 46.0), Sense::click());
-                    if resp.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    let bg = if selected {
-                        pal.btn_active_bg
-                    } else if resp.hovered() {
-                        pal.btn_hover_bg
-                    } else {
-                        pal.input_bg
-                    };
-                    let stroke = if selected {
-                        Stroke::new(1.5_f32, pal.accent_bright)
-                    } else {
-                        Stroke::new(1.0_f32, pal.border)
-                    };
-                    ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
-                    ui.painter()
-                        .rect_stroke(rect, CornerRadius::same(8), stroke, egui::StrokeKind::Inside);
+                for chunk in ThemeMode::ALL.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for &mode in chunk {
+                            let selected = self.settings.theme == mode;
+                            let prev = ForgePalette::for_mode(mode);
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(card_w, 50.0), Sense::click());
+                            self.last_card_rects.push(rect);
+                            if resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let bg = if selected {
+                                pal.btn_active_bg
+                            } else if resp.hovered() {
+                                pal.btn_hover_bg
+                            } else {
+                                pal.input_bg
+                            };
+                            let stroke = if selected {
+                                Stroke::new(1.5_f32, pal.accent_bright)
+                            } else {
+                                Stroke::new(1.0_f32, pal.border)
+                            };
+                            ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+                            ui.painter().rect_stroke(
+                                rect,
+                                CornerRadius::same(8),
+                                stroke,
+                                egui::StrokeKind::Inside,
+                            );
 
-                    // 48×30 mini pencere önizlemesi
-                    let mini = Rect::from_min_size(
-                        Pos2::new(rect.min.x + 10.0, rect.center().y - 15.0),
-                        Vec2::new(48.0, 30.0),
-                    );
-                    ui.painter()
-                        .rect_filled(mini, CornerRadius::same(4), prev.canvas_bg);
-                    let top_bar = Rect::from_min_size(mini.min, Vec2::new(48.0, 8.0));
-                    ui.painter()
-                        .rect_filled(top_bar, CornerRadius::same(2), prev.title_bg);
-                    let side_bar =
-                        Rect::from_min_size(Pos2::new(mini.min.x, mini.min.y + 8.0), Vec2::new(12.0, 22.0));
-                    ui.painter()
-                        .rect_filled(side_bar, CornerRadius::ZERO, prev.sidebar_bg);
-                    ui.painter().rect_stroke(
-                        mini,
-                        CornerRadius::same(4),
-                        Stroke::new(1.0_f32, prev.border),
-                        egui::StrokeKind::Inside,
-                    );
+                            let mini = Rect::from_min_size(
+                                Pos2::new(rect.min.x + 10.0, rect.center().y - 15.0),
+                                Vec2::new(48.0, 30.0),
+                            );
+                            ui.painter()
+                                .rect_filled(mini, CornerRadius::same(4), prev.canvas_bg);
+                            let top_bar = Rect::from_min_size(mini.min, Vec2::new(48.0, 8.0));
+                            ui.painter()
+                                .rect_filled(top_bar, CornerRadius::same(2), prev.title_bg);
+                            let side_bar = Rect::from_min_size(
+                                Pos2::new(mini.min.x, mini.min.y + 8.0),
+                                Vec2::new(12.0, 22.0),
+                            );
+                            ui.painter()
+                                .rect_filled(side_bar, CornerRadius::ZERO, prev.sidebar_bg);
+                            ui.painter().rect_stroke(
+                                mini,
+                                CornerRadius::same(4),
+                                Stroke::new(1.0_f32, prev.border),
+                                egui::StrokeKind::Inside,
+                            );
 
-                    let clip = ui.painter().with_clip_rect(Rect::from_min_max(
-                        Pos2::new(mini.max.x + 10.0, rect.min.y),
-                        Pos2::new(rect.max.x - 10.0, rect.max.y),
-                    ));
-                    clip.text(
-                        Pos2::new(mini.max.x + 12.0, rect.min.y + 15.0),
-                        Align2::LEFT_CENTER,
-                        mode.label_tr(),
-                        bold_font(12.2),
-                        pal.text_primary,
-                    );
-                    clip.text(
-                        Pos2::new(mini.max.x + 12.0, rect.min.y + 32.0),
-                        Align2::LEFT_CENTER,
-                        mode.desc_tr(),
-                        regular_font(10.5),
-                        pal.text_muted,
-                    );
-                    if resp.clicked() {
-                        picked_theme = Some(mode);
-                    }
-                    ui.add_space(4.0);
+                            let text_avail = (rect.max.x - (mini.max.x + 20.0)).max(60.0);
+                            let max_desc = (text_avail / 5.9).max(16.0) as usize;
+                            let desc_cut = truncate_ellipsis(mode.desc_tr(), max_desc);
+                            let clip = ui.painter().with_clip_rect(Rect::from_min_max(
+                                Pos2::new(mini.max.x + 10.0, rect.min.y),
+                                Pos2::new(rect.max.x - 8.0, rect.max.y),
+                            ));
+                            clip.text(
+                                Pos2::new(mini.max.x + 12.0, rect.min.y + 16.0),
+                                Align2::LEFT_CENTER,
+                                mode.label_tr(),
+                                bold_font(12.0),
+                                pal.text_primary,
+                            );
+                            clip.text(
+                                Pos2::new(mini.max.x + 12.0, rect.min.y + 34.0),
+                                Align2::LEFT_CENTER,
+                                desc_cut,
+                                regular_font(10.2),
+                                pal.text_muted,
+                            );
+                            if resp.on_hover_text(mode.desc_tr()).clicked() {
+                                picked_theme = Some(mode);
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
                 }
 
                 if let Some(m) = picked_theme {
                     self.set_theme(ctx, m);
                 }
 
-                ui.add_space(8.0);
-                let mut changed = false;
-                changed |= ui
-                    .checkbox(
-                        &mut self.settings.sync_theme_to_apps,
-                        "Tema değişikliğini AnvilGrid ve AnvilWrite ayarlarına otomatik eşitle",
-                    )
-                    .changed();
-                if changed {
+                ui.add_space(6.0);
+                let cb_sync = ui.checkbox(
+                    &mut self.settings.sync_theme_to_apps,
+                    "Tema değişikliğini AnvilGrid ve AnvilWrite ayarlarına otomatik eşitle",
+                );
+                if cb_sync.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if cb_sync.changed() {
                     self.settings.save();
                 }
-                ui.add_space(4.0);
-                if fluent_secondary_btn(ui, pal, "Şimdi Tüm Uygulamalara Eşitle", 190.0).clicked() {
-                    let n = sync_theme_to_all_apps(self.settings.theme);
+                ui.add_space(6.0);
+                if fluent_secondary_btn(ui, pal, "Şimdi Tüm Uygulamalara Eşitle", 190.0).clicked()
+                {
+                    let ids = self.installed_app_ids();
+                    let n = sync_theme_to_installed_apps(self.settings.theme, &ids);
                     self.status_banner = Some((
-                        format!(
-                            "'{}' teması {} uygulamaya eşitlendi.",
-                            self.settings.theme.short_label_tr(),
-                            n
-                        ),
-                        false,
+                        if n > 0 {
+                            format!(
+                                "'{}' teması {} uygulamaya eşitlendi.",
+                                self.settings.theme.short_label_tr(),
+                                n
+                            )
+                        } else {
+                            "Eşitlenecek kurulu uygulama bulunamadı.".to_string()
+                        },
+                        n == 0,
                     ));
                 }
             });
 
         ui.add_space(12.0);
 
-        // 2. Başlatıcı Davranışı & Hakkında
+        // 2. Genel Tercihler & Hakkında
         Frame::new()
             .fill(pal.card_bg)
             .stroke(Stroke::new(1.0_f32, pal.border))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                let inner_w = (avail_w - 34.0).max(200.0);
+                ui.set_width(inner_w);
                 ui.label(
                     egui::RichText::new("Genel Tercihler ve Güncelleme")
                         .font(bold_font(13.5))
@@ -1663,18 +2171,22 @@ impl AnvilForgeApp {
                 );
                 ui.add_space(6.0);
                 let mut changed = false;
-                changed |= ui
-                    .checkbox(
-                        &mut self.settings.auto_check_updates,
-                        "Başlangıçta tüm uygulamalar için GitHub Releases güncellemelerini denetle",
-                    )
-                    .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut self.settings.minimize_on_launch,
-                        "Bir uygulama başlatıldığında Anvil Forge'u simge durumuna küçült",
-                    )
-                    .changed();
+                let cb1 = ui.checkbox(
+                    &mut self.settings.auto_check_updates,
+                    "Başlangıçta tüm uygulamalar için GitHub Releases güncellemelerini denetle",
+                );
+                if cb1.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                changed |= cb1.changed();
+                let cb2 = ui.checkbox(
+                    &mut self.settings.minimize_on_launch,
+                    "Bir uygulama başlatıldığında Anvil Forge'u simge durumuna küçült",
+                );
+                if cb2.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                changed |= cb2.changed();
                 if changed {
                     self.settings.save();
                 }
@@ -1688,35 +2200,55 @@ impl AnvilForgeApp {
                         .font(bold_font(13.0))
                         .color(pal.accent_bright),
                 );
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Ayar dosyası: {}",
-                        ForgeSettings::config_path().display()
-                    ))
-                    .font(regular_font(10.8))
-                    .color(pal.text_muted),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "Ayar dosyası: {}",
+                            ForgeSettings::config_path().display()
+                        ))
+                        .font(regular_font(10.8))
+                        .color(pal.text_muted),
+                    )
+                    .truncate(),
                 );
+                if let Some(ref busy_msg) = self.forge_busy {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!("Durum: {}", busy_msg))
+                            .font(bold_font(11.5))
+                            .color(pal.accent_bright),
+                    );
+                }
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    if fluent_secondary_btn(ui, pal, "Güncellemeleri Denetle", 156.0).clicked() {
-                        self.trigger_update_check(ctx);
-                    }
+                    let check_busy = self.pending_release_checks > 0;
+                    ui.add_enabled_ui(!check_busy, |ui| {
+                        let lbl = if check_busy {
+                            "Denetleniyor..."
+                        } else {
+                            "Güncellemeleri Denetle"
+                        };
+                        if fluent_secondary_btn(ui, pal, lbl, 156.0).clicked() {
+                            self.trigger_update_check(ctx);
+                        }
+                    });
                     if self.forge_has_update() {
+                        let busy = self.is_any_install_busy();
                         let ver = self
                             .forge_latest
                             .as_ref()
-                            .map(|r| r.version.as_str())
-                            .unwrap_or("yeni");
-                        if fluent_primary_btn_colored(
-                            ui,
-                            pal.accent,
-                            &format!("Anvil Forge v{} Güncelle", ver),
-                            172.0,
-                        )
-                        .clicked()
-                        {
-                            self.start_install_or_update(ctx, UpdateTarget::Forge);
-                        }
+                            .map(|r| r.version.clone())
+                            .unwrap_or_else(|| "yeni".to_string());
+                        ui.add_enabled_ui(!busy, |ui| {
+                            let lbl = if let Some(ref m) = self.forge_busy {
+                                m.clone()
+                            } else {
+                                format!("Anvil Forge v{} Güncelle", ver)
+                            };
+                            if fluent_primary_btn_colored(ui, pal.accent, &lbl, 172.0).clicked() {
+                                self.start_install_or_update(ctx, UpdateTarget::Forge);
+                            }
+                        });
                     }
                 });
             });
@@ -1779,24 +2311,32 @@ impl AnvilForgeApp {
             ));
         }
 
-        let q = self.command_query.trim().to_lowercase();
+        let q = fold_turkish_search(self.command_query.trim());
         let filtered: Vec<(String, String, CmdAction)> = items
             .into_iter()
             .filter(|(t, c, _)| {
-                q.is_empty() || t.to_lowercase().contains(&q) || c.to_lowercase().contains(&q)
+                q.is_empty()
+                    || fold_turkish_search(t).contains(&q)
+                    || fold_turkish_search(c).contains(&q)
             })
             .collect();
 
+        let mut key_navigated = false;
         if !filtered.is_empty() {
             if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
                 self.command_selected = (self.command_selected + 1) % filtered.len();
+                key_navigated = true;
             } else if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
-                self.command_selected = (self.command_selected + filtered.len() - 1) % filtered.len();
+                self.command_selected =
+                    (self.command_selected + filtered.len() - 1) % filtered.len();
+                key_navigated = true;
             }
             self.command_selected = self.command_selected.min(filtered.len() - 1);
         } else {
             self.command_selected = 0;
         }
+
+        let pointer_moved = ctx.input(|i| i.pointer.delta() != Vec2::ZERO);
 
         let mut exec: Option<CmdAction> = None;
         if ctx.input(|i| i.key_pressed(Key::Enter)) {
@@ -1805,24 +2345,25 @@ impl AnvilForgeApp {
             }
         }
 
+        let modal_w = (ctx.screen_rect().width() - 48.0).clamp(320.0, 480.0);
         let mut open = true;
         egui::Window::new("Hızlı Başlatıcı (Ctrl+K)")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 68.0))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 62.0))
             .show(ctx, |ui| {
-                ui.set_width(480.0);
+                ui.set_width(modal_w);
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.command_query)
-                        .desired_width(480.0)
+                        .desired_width(modal_w)
                         .hint_text("Uygulama, tema veya son dosya yazın... (↑/↓, Enter, Esc)"),
                 );
                 resp.request_focus();
                 ui.add_space(6.0);
 
                 egui::ScrollArea::vertical()
-                    .max_height(300.0)
+                    .max_height((ctx.screen_rect().height() - 180.0).clamp(160.0, 300.0))
                     .show(ui, |ui| {
                         for (idx, (title, cat, act)) in filtered.iter().enumerate() {
                             let sel = idx == self.command_selected;
@@ -1832,7 +2373,12 @@ impl AnvilForgeApp {
                             );
                             if bresp.hovered() {
                                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                self.command_selected = idx;
+                                if pointer_moved {
+                                    self.command_selected = idx;
+                                }
+                            }
+                            if sel && key_navigated {
+                                bresp.scroll_to_me(Some(egui::Align::Center));
                             }
                             if sel || bresp.hovered() {
                                 ui.painter().rect_filled(
@@ -1841,7 +2387,11 @@ impl AnvilForgeApp {
                                     if sel { pal.btn_active_bg } else { pal.btn_hover_bg },
                                 );
                             }
-                            ui.painter().text(
+                            let clip = ui.painter().with_clip_rect(Rect::from_min_max(
+                                Pos2::new(r.min.x + 8.0, r.min.y),
+                                Pos2::new(r.max.x - 80.0, r.max.y),
+                            ));
+                            clip.text(
                                 Pos2::new(r.min.x + 10.0, r.center().y),
                                 Align2::LEFT_CENTER,
                                 title,
@@ -1909,7 +2459,8 @@ impl AnvilForgeApp {
             CornerRadius::ZERO,
             Color32::from_rgba_unmultiplied(12, 18, 30, 145),
         );
-        let box_r = Rect::from_center_size(screen.center(), Vec2::new(380.0, 92.0));
+        let box_w = (screen.width() - 48.0).clamp(260.0, 380.0);
+        let box_r = Rect::from_center_size(screen.center(), Vec2::new(box_w, 88.0));
         painter.rect_filled(box_r, CornerRadius::same(12), box_bg);
         painter.rect_stroke(
             box_r,
@@ -1921,7 +2472,7 @@ impl AnvilForgeApp {
             box_r.center(),
             Align2::CENTER_CENTER,
             label,
-            bold_font(14.5),
+            bold_font(14.0),
             Color32::WHITE,
         );
     }
@@ -1930,6 +2481,16 @@ impl AnvilForgeApp {
 impl eframe::App for AnvilForgeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.render_frame(ctx);
+    }
+}
+
+pub fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars || max_chars < 4 {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{}…", cut)
     }
 }
 
@@ -1960,10 +2521,11 @@ fn sidebar_nav_item(
     icon: Icon,
     label: &str,
     selected: bool,
-    badge: Option<(String, Color32)>,
+    badge: Option<(String, Color32, Color32)>,
+    icon_rail: bool,
 ) -> egui::Response {
     let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -1981,41 +2543,80 @@ fn sidebar_nav_item(
             .rect_filled(rect, CornerRadius::same(7), pal.btn_hover_bg);
     }
 
-    let icon_r = Rect::from_min_size(
-        Pos2::new(rect.min.x + 12.0, rect.center().y - 8.0),
-        Vec2::splat(16.0),
-    );
-    paint_icon(
-        ui.painter(),
-        icon_r,
-        icon,
-        if selected { pal.accent_bright } else { pal.icon_stroke },
-    );
-
-    ui.painter().text(
-        Pos2::new(icon_r.max.x + 10.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        if selected { bold_font(12.2) } else { regular_font(12.2) },
-        pal.text_primary,
-    );
-
-    if let Some((txt, bg)) = badge {
-        let g = ui
-            .painter()
-            .layout_no_wrap(txt.clone(), bold_font(10.0), Color32::WHITE);
-        let bw = (g.size().x + 10.0).max(18.0);
-        let br = Rect::from_center_size(Pos2::new(rect.max.x - bw * 0.5 - 8.0, rect.center().y), Vec2::new(bw, 17.0));
-        ui.painter().rect_filled(br, CornerRadius::same(8), bg);
-        ui.painter().text(
-            br.center(),
-            Align2::CENTER_CENTER,
-            txt,
-            bold_font(10.0),
-            Color32::WHITE,
+    if icon_rail {
+        let icon_r = Rect::from_center_size(rect.center(), Vec2::splat(18.0));
+        paint_icon(
+            ui.painter(),
+            icon_r,
+            icon,
+            if selected {
+                pal.accent_bright
+            } else {
+                pal.icon_stroke
+            },
         );
+        if let Some((_, bg, _)) = badge {
+            ui.painter()
+                .circle_filled(Pos2::new(rect.max.x - 8.0, rect.min.y + 9.0), 3.5, bg);
+        }
+        resp.on_hover_text(label)
+    } else {
+        let icon_r = Rect::from_min_size(
+            Pos2::new(rect.min.x + 12.0, rect.center().y - 8.0),
+            Vec2::splat(16.0),
+        );
+        paint_icon(
+            ui.painter(),
+            icon_r,
+            icon,
+            if selected {
+                pal.accent_bright
+            } else {
+                pal.icon_stroke
+            },
+        );
+
+        let text_max_x = if badge.is_some() {
+            rect.max.x - 36.0
+        } else {
+            rect.max.x - 8.0
+        };
+        let clip = ui.painter().with_clip_rect(Rect::from_min_max(
+            Pos2::new(icon_r.max.x + 8.0, rect.min.y),
+            Pos2::new(text_max_x, rect.max.y),
+        ));
+        clip.text(
+            Pos2::new(icon_r.max.x + 10.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            if selected {
+                bold_font(12.2)
+            } else {
+                regular_font(12.2)
+            },
+            pal.text_primary,
+        );
+
+        if let Some((txt, bg, fg)) = badge {
+            let g = ui
+                .painter()
+                .layout_no_wrap(txt.clone(), bold_font(10.0), fg);
+            let bw = (g.size().x + 10.0).max(18.0);
+            let br = Rect::from_center_size(
+                Pos2::new(rect.max.x - bw * 0.5 - 8.0, rect.center().y),
+                Vec2::new(bw, 17.0),
+            );
+            ui.painter().rect_filled(br, CornerRadius::same(8), bg);
+            ui.painter().text(
+                br.center(),
+                Align2::CENTER_CENTER,
+                txt,
+                bold_font(10.0),
+                fg,
+            );
+        }
+        resp
     }
-    resp
 }
 
 fn load_png_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<TextureHandle> {

@@ -7,7 +7,8 @@ use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 mod imp {
     use std::ffi::{c_void, OsStr};
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
 
     type Hwnd = isize;
     type Hinstance = isize;
@@ -88,7 +89,7 @@ mod imp {
     }
 
     static ICON_APPLIED: AtomicBool = AtomicBool::new(false);
-    static LAST_SIG: AtomicU64 = AtomicU64::new(0);
+    static LAST_FRAME_STATE: Mutex<Option<(u32, u32, u32, bool)>> = Mutex::new(None);
 
     fn to_wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -192,13 +193,11 @@ mod imp {
         let cap_ref = rgb_to_colorref(caption_rgb);
         let txt_ref = rgb_to_colorref(text_rgb);
         let brd_ref = rgb_to_colorref(border_rgb);
-        let sig: u64 = (1u64 << 63)
-            | ((dark_caption as u64) << 62)
-            | ((cap_ref as u64) << 38)
-            | ((txt_ref as u64) << 14)
-            | ((brd_ref as u64) & 0x3FFF);
-        if LAST_SIG.load(Ordering::Relaxed) == sig {
-            return;
+        let next_state = (cap_ref, txt_ref, brd_ref, dark_caption);
+        if let Ok(guard) = LAST_FRAME_STATE.lock() {
+            if *guard == Some(next_state) {
+                return;
+            }
         }
         let hwnd = find_main_hwnd();
         if hwnd == 0 {
@@ -253,7 +252,9 @@ mod imp {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
-        LAST_SIG.store(sig, Ordering::Relaxed);
+        if let Ok(mut guard) = LAST_FRAME_STATE.lock() {
+            *guard = Some(next_state);
+        }
     }
 }
 
@@ -413,12 +414,11 @@ pub fn handle_borderless_window_resize(ctx: &egui::Context) {
     let near_top = pos.y <= screen.min.y + 3.5;
     let near_bottom = pos.y >= screen.max.y - corner;
 
-    let in_close_zone = pos.x >= screen.max.x - 38.0 && pos.y <= screen.min.y + 36.0;
+    // Sağ üstteki tüm 3 pencere kontrol düğmesini (`−`, `□`, `×` = 114×36px) koru
+    let in_win_controls = pos.x >= screen.max.x - 114.0 && pos.y <= screen.min.y + 36.0;
     let dir = if (left && near_top) || (top && near_left) {
         Some(egui::ResizeDirection::NorthWest)
-    } else if (!in_close_zone && ((right && near_top) || (top && near_right)))
-        || (pos.x >= screen.max.x - 2.5 && pos.y <= screen.min.y + 2.5)
-    {
+    } else if !in_win_controls && ((right && near_top) || (top && near_right)) {
         Some(egui::ResizeDirection::NorthEast)
     } else if (left && near_bottom) || (bottom && near_left) {
         Some(egui::ResizeDirection::SouthWest)
@@ -426,9 +426,9 @@ pub fn handle_borderless_window_resize(ctx: &egui::Context) {
         Some(egui::ResizeDirection::SouthEast)
     } else if left {
         Some(egui::ResizeDirection::West)
-    } else if right && !in_close_zone {
+    } else if right && !in_win_controls {
         Some(egui::ResizeDirection::East)
-    } else if top && !in_close_zone {
+    } else if top && !in_win_controls {
         Some(egui::ResizeDirection::North)
     } else if bottom {
         Some(egui::ResizeDirection::South)

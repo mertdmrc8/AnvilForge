@@ -15,7 +15,6 @@ pub enum Icon {
     PinFilled,
     ThemeSun,
     ThemeMoon,
-    Play,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -110,10 +109,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.circle_stroke(p(-0.5, 0.0), 4.8 * u, st);
             painter.line_segment([p(1.5, -3.5), p(0.0, 0.0)], st);
             painter.line_segment([p(0.0, 0.0), p(2.2, 3.6)], st);
-        }
-        Icon::Play => {
-            let pts = vec![p(-3.2, -4.8), p(5.0, 0.0), p(-3.2, 4.8)];
-            painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
         }
     }
 }

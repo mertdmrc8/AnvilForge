@@ -1,14 +1,17 @@
 //! Anvil Forge kalıcı ayarları (`%LOCALAPPDATA%\AnvilForge\settings.json`)
-//! ve `AnvilGrid` / `AnvilWrite` ile güvenli JSON alan-korumalı tema eşitleme.
+//! ve `AnvilGrid` / `AnvilWrite` ile atomik, alan-korumalı tema eşitleme.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::AppId;
+use crate::catalog::{normalize_path_key, AppId};
 use crate::theme::ThemeMode;
+
+static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -40,6 +43,31 @@ pub fn local_app_data_root() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+fn write_file_atomic(target: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Klasör oluşturulamadı ({}): {}", parent.display(), e))?;
+    }
+    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_extension(format!("json.tmp.{}.{}", std::process::id(), seq));
+    fs::write(&tmp, content)
+        .map_err(|e| format!("Geçici dosya yazılamadı ({}): {}", tmp.display(), e))?;
+    if let Err(rename_err) = fs::rename(&tmp, target) {
+        // Windows üzerinde hedef mevcutsa önce kaldırıp tekrar dene
+        let _ = fs::remove_file(target);
+        if let Err(e2) = fs::rename(&tmp, target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "Atomik kayıt başarısız ({}): {} / {}",
+                target.display(),
+                rename_err,
+                e2
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl ForgeSettings {
     pub fn config_path() -> PathBuf {
         local_app_data_root().join("AnvilForge").join("settings.json")
@@ -57,48 +85,61 @@ impl ForgeSettings {
 
     pub fn save(&self) {
         let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
+            let _ = write_file_atomic(&path, &json);
         }
     }
 
     pub fn is_pinned(&self, path: &Path) -> bool {
-        let target = path.to_string_lossy();
+        let key = normalize_path_key(path);
         self.pinned_files
             .iter()
-            .any(|p| p.eq_ignore_ascii_case(&target))
+            .any(|p| normalize_path_key(Path::new(p)) == key)
     }
 
     pub fn toggle_pin(&mut self, path: &Path) -> bool {
-        let target = path.to_string_lossy().to_string();
+        let key = normalize_path_key(path);
         if let Some(idx) = self
             .pinned_files
             .iter()
-            .position(|p| p.eq_ignore_ascii_case(&target))
+            .position(|p| normalize_path_key(Path::new(p)) == key)
         {
             self.pinned_files.remove(idx);
             self.save();
             false
         } else {
-            self.pinned_files.insert(0, target);
+            self.pinned_files
+                .insert(0, path.to_string_lossy().to_string());
             self.save();
             true
         }
     }
 }
 
-/// Bir hedef uygulamanın `settings.json` dosyasında YALNIZCA `"theme"` anahtarını günceller;
-/// mevcut tüm diğer kullanıcı ayarlarını (yazı tipi, son dosyalar, otomatik kurtarma vb.) birebir korur.
+/// Bir hedef uygulamanın `settings.json` dosyasında YALNIZCA `"theme"` anahtarını atomik olarak günceller;
+/// bozuk/kilitli bir mevcut dosyayı asla sessizce boşaltıp kullanıcı ayarlarını silmez.
 pub fn patch_theme_in_json_file(settings_path: &Path, theme: ThemeMode) -> Result<(), String> {
     let mut val = if settings_path.exists() {
         let raw = fs::read_to_string(settings_path)
             .map_err(|e| format!("Okuma hatası ({}): {}", settings_path.display(), e))?;
-        match serde_json::from_str::<serde_json::Value>(&raw) {
-            Ok(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
-            _ => serde_json::json!({}),
+        if raw.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
+                Ok(_) => {
+                    return Err(format!(
+                        "Ayar dosyası JSON nesnesi değil, veri kaybını önlemek için atlandı: {}",
+                        settings_path.display()
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Ayar dosyası ayrıştırılamadı (koruma amaçlı üzerine yazılmadı): {}",
+                        e
+                    ));
+                }
+            }
         }
     } else {
         serde_json::json!({})
@@ -111,27 +152,23 @@ pub fn patch_theme_in_json_file(settings_path: &Path, theme: ThemeMode) -> Resul
         );
     }
 
-    if let Some(parent) = settings_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Klasör oluşturulamadı ({}): {}", parent.display(), e))?;
-    }
     let serialized = serde_json::to_string_pretty(&val)
         .map_err(|e| format!("JSON serileştirme hatası: {}", e))?;
-    fs::write(settings_path, serialized)
-        .map_err(|e| format!("Yazma hatası ({}): {}", settings_path.display(), e))?;
-    Ok(())
+    write_file_atomic(settings_path, &serialized)
 }
 
-/// Seçili temayı `AnvilGrid` ve `AnvilWrite` ayar dosyalarına eşitler.
-pub fn sync_theme_to_all_apps(theme: ThemeMode) -> usize {
+/// Seçili temayı kurulu veya veri klasörü mevcut olan `AnvilGrid` ve `AnvilWrite` uygulamalarına eşitler.
+pub fn sync_theme_to_installed_apps(theme: ThemeMode, installed_ids: &[AppId]) -> usize {
     let root = local_app_data_root();
-    let targets = [
-        root.join("AnvilGrid").join("settings.json"),
-        root.join("AnvilWrite").join("settings.json"),
-    ];
     let mut synced = 0usize;
-    for path in &targets {
-        if patch_theme_in_json_file(path, theme).is_ok() {
+    for id in [AppId::AnvilGrid, AppId::AnvilWrite] {
+        let dir = root.join(id.name());
+        let is_installed = installed_ids.contains(&id);
+        if !is_installed && !dir.exists() {
+            continue;
+        }
+        let path = dir.join("settings.json");
+        if patch_theme_in_json_file(&path, theme).is_ok() {
             synced += 1;
         }
     }

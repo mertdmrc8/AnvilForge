@@ -38,7 +38,7 @@ fn main() -> eframe::Result<()> {
         .with_title(format!("Anvil Forge v{}", updater::CURRENT_VERSION))
         .with_decorations(false)
         .with_inner_size([1140.0, 740.0])
-        .with_min_inner_size([820.0, 540.0])
+        .with_min_inner_size([640.0, 480.0])
         .with_drag_and_drop(true);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);

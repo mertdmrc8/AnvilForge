@@ -1,12 +1,12 @@
 //! AnvilGrid ve AnvilWrite son kullanılan dosyalarını tek bir birleşik listede toplar,
-//! yinelenen yolları ayıklar, sabitleme (pin) ve arama/filtreleme desteği sunar.
+//! Türkçe duyarlı tekilleştirme, sabitleme (pin) ve arama/filtreleme desteği sunar.
 
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use crate::catalog::{route_file_to_app, AppId};
+use crate::catalog::{fold_turkish_search, normalize_path_key, route_file_to_app, AppId};
 use crate::settings::{local_app_data_root, ForgeSettings};
 
 #[derive(Clone, Debug)]
@@ -32,8 +32,6 @@ impl RecentFileEntry {
     }
 }
 
-/// Hem `AnvilGrid` (`recent_files.json`) hem `AnvilWrite` (`settings.json -> recent_files`)
-/// hem de sabitlenen dosyaları okuyup tekilleştirilmiş, sabitlenenler üstte olacak şekilde döndürür.
 pub fn collect_recent_files(settings: &ForgeSettings) -> Vec<RecentFileEntry> {
     let root = local_app_data_root();
     let grid_recent = root.join("AnvilGrid").join("recent_files.json");
@@ -81,11 +79,11 @@ pub fn collect_recent_files_from_sources(
         }
     }
 
-    // Tekilleştir (Windows için büyük/küçük harf duyarsız)
+    // Türkçe Unicode + ayırıcı (`/` vs `\`) duyarlı tekilleştirme
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<RecentFileEntry> = Vec::new();
     for (path, app) in raw_entries {
-        let key = path.to_string_lossy().to_ascii_lowercase();
+        let key = normalize_path_key(&path);
         if key.is_empty() || !seen.insert(key) {
             continue;
         }
@@ -120,7 +118,6 @@ pub fn collect_recent_files_from_sources(
         });
     }
 
-    // Sabitlenenler en üstte, ardından en son değiştirilenler
     out.sort_by(|a, b| {
         b.pinned
             .cmp(&a.pinned)
@@ -170,15 +167,15 @@ pub fn filter_recent_entries<'a>(
     filter: RecentFilter,
     query: &str,
 ) -> Vec<&'a RecentFileEntry> {
-    let q = query.trim().to_lowercase();
+    let q = fold_turkish_search(query.trim());
     entries
         .iter()
         .filter(|e| filter.matches(e))
         .filter(|e| {
             q.is_empty()
-                || e.file_name.to_lowercase().contains(&q)
-                || e.folder_display.to_lowercase().contains(&q)
-                || e.app.name().to_lowercase().contains(&q)
+                || fold_turkish_search(&e.file_name).contains(&q)
+                || fold_turkish_search(&e.folder_display).contains(&q)
+                || fold_turkish_search(e.app.name()).contains(&q)
         })
         .collect()
 }
