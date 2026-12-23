@@ -1,0 +1,7 @@
+/target
+/dist
+*.old.exe
+*.new.exe
+*.tmp
+.DS_Store
+Thumbs.db

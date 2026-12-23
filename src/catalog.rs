@@ -1,0 +1,458 @@
+//! Anvil uygulama kataloğu, Windows Kayıt Defteri + klasör otomatik algılama,
+//! akıllı dosya uzantısı yönlendiricisi ve süreç başlatıcısı.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use semver::Version;
+use serde::{Deserialize, Serialize};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AppId {
+    AnvilGrid,
+    AnvilWrite,
+    AnvilPress,
+}
+
+impl AppId {
+    pub const ALL: &'static [AppId] = &[AppId::AnvilGrid, AppId::AnvilWrite, AppId::AnvilPress];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AnvilGrid => "AnvilGrid",
+            Self::AnvilWrite => "AnvilWrite",
+            Self::AnvilPress => "AnvilPress",
+        }
+    }
+
+    pub fn tagline_tr(self) -> &'static str {
+        match self {
+            Self::AnvilGrid => "Elektronik Tablo ve Veri Analizi",
+            Self::AnvilWrite => "Kelime İşlemci ve Belge Düzenleyici",
+            Self::AnvilPress => "PDF Görüntüleyici ve Belge Düzenleyici",
+        }
+    }
+
+    pub fn description_tr(self) -> &'static str {
+        match self {
+            Self::AnvilGrid => {
+                "1M+ satır desteği, çift dilli formül motoru, grafikler, özet tablo ve .xlsx/.csv uyumluluğu."
+            }
+            Self::AnvilWrite => {
+                "Akademik makale, .docx/.pdf/.rtf desteği, canlı stiller, grafikler, denklemler ve şifreleme."
+            }
+            Self::AnvilPress => {
+                "Hızlı yerel PDF görüntüleme, birleştirme, bölme, açıklama ekleme ve dijital imzalama."
+            }
+        }
+    }
+
+    pub fn exe_name(self) -> &'static str {
+        match self {
+            Self::AnvilGrid => "AnvilGrid.exe",
+            Self::AnvilWrite => "AnvilWrite.exe",
+            Self::AnvilPress => "AnvilPress.exe",
+        }
+    }
+
+    pub fn github_repo(self) -> Option<&'static str> {
+        match self {
+            Self::AnvilGrid => Some("AnvilGrid"),
+            Self::AnvilWrite => Some("AnvilWrite"),
+            Self::AnvilPress => None,
+        }
+    }
+
+    pub fn inno_app_guid(self) -> Option<&'static str> {
+        match self {
+            Self::AnvilGrid => Some("{A4C7E912-3B58-4D1F-8E24-9C61A5F0B3D2}_is1"),
+            Self::AnvilWrite => Some("{E8F3B421-9D6A-47B2-B104-6F82D7C3E915}_is1"),
+            Self::AnvilPress => None,
+        }
+    }
+
+    pub fn is_coming_soon(self) -> bool {
+        matches!(self, Self::AnvilPress)
+    }
+
+    pub fn supported_extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::AnvilGrid => &["xlsx", "xlsm", "xlsb", "xls", "csv", "tsv", "ods"],
+            Self::AnvilWrite => &["docx", "awdoc", "rtf", "md", "markdown", "txt"],
+            Self::AnvilPress => &["pdf"],
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::AnvilGrid => "Tablo",
+            Self::AnvilWrite => "Belge",
+            Self::AnvilPress => "PDF",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledInfo {
+    pub exe_path: PathBuf,
+    pub version: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AppEntry {
+    pub id: AppId,
+    pub installed: Option<InstalledInfo>,
+    pub latest_version: Option<String>,
+    pub latest_download_url: Option<String>,
+    pub latest_is_setup: bool,
+    pub latest_html_url: Option<String>,
+    pub busy_status: Option<String>,
+}
+
+impl AppEntry {
+    pub fn new(id: AppId) -> Self {
+        Self {
+            id,
+            installed: None,
+            latest_version: None,
+            latest_download_url: None,
+            latest_is_setup: true,
+            latest_html_url: None,
+            busy_status: None,
+        }
+    }
+
+    pub fn has_update(&self) -> bool {
+        let (Some(inst), Some(latest)) = (&self.installed, &self.latest_version) else {
+            return false;
+        };
+        let Some(inst_ver) = inst.version.as_deref() else {
+            return false;
+        };
+        is_newer_version(inst_ver, latest)
+    }
+
+    pub fn status_badge_tr(&self) -> String {
+        if self.id.is_coming_soon() {
+            return "Yakında".to_string();
+        }
+        if let Some(ref msg) = self.busy_status {
+            return msg.clone();
+        }
+        match (&self.installed, &self.latest_version) {
+            (Some(inst), Some(latest)) if self.has_update() => {
+                format!(
+                    "v{} → v{}",
+                    inst.version.as_deref().unwrap_or("?"),
+                    latest
+                )
+            }
+            (Some(inst), _) => match &inst.version {
+                Some(v) => format!("v{} • Kurulu", v),
+                None => "Kurulu".to_string(),
+            },
+            (None, Some(latest)) => format!("Kurulu Değil • v{}", latest),
+            (None, None) => "Kurulu Değil".to_string(),
+        }
+    }
+}
+
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    let cur_clean = current.trim().trim_start_matches('v');
+    let lat_clean = latest.trim().trim_start_matches('v');
+    match (Version::parse(cur_clean), Version::parse(lat_clean)) {
+        (Ok(c), Ok(l)) => l > c,
+        _ => false,
+    }
+}
+
+/// Dosya uzantısına göre hangi Anvil uygulamasının açacağını belirler.
+pub fn route_file_to_app(path: &Path) -> Option<AppId> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    match ext.as_str() {
+        "xlsx" | "xlsm" | "xlsb" | "xls" | "csv" | "tsv" | "ods" => Some(AppId::AnvilGrid),
+        "docx" | "awdoc" | "rtf" | "md" | "markdown" | "txt" => Some(AppId::AnvilWrite),
+        "pdf" => Some(AppId::AnvilPress),
+        _ => None,
+    }
+}
+
+/// Belirli bir uygulamanın kurulu `.exe` yolunu ve sürümünü algılar.
+pub fn detect_installed_app(
+    id: AppId,
+    custom_paths: &HashMap<AppId, PathBuf>,
+) -> Option<InstalledInfo> {
+    if id.is_coming_soon() {
+        return None;
+    }
+
+    // 1. Kullanıcının özel belirlediği yol
+    if let Some(custom) = custom_paths.get(&id) {
+        if custom.is_file() {
+            let ver = read_inno_registry_info(id).and_then(|(_, v)| v);
+            return Some(InstalledInfo {
+                exe_path: custom.clone(),
+                version: ver,
+            });
+        }
+    }
+
+    // 2. Windows Inno Setup Uninstall Kayıt Defteri (en güvenilir sürüm + yol kaynağı)
+    if let Some((reg_dir, reg_ver)) = read_inno_registry_info(id) {
+        let exe = reg_dir.join(id.exe_name());
+        if exe.is_file() {
+            return Some(InstalledInfo {
+                exe_path: exe,
+                version: reg_ver,
+            });
+        }
+    }
+
+    // 3. Standart kurulum klasörleri & taşınabilir / geliştirme yedekleri
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        candidates.push(PathBuf::from(pf).join(id.name()).join(id.exe_name()));
+    }
+    if let Some(pf86) = std::env::var_os("ProgramFiles(x86)") {
+        candidates.push(PathBuf::from(pf86).join(id.name()).join(id.exe_name()));
+    }
+    if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+        let lab = PathBuf::from(la);
+        candidates.push(lab.join("Programs").join(id.name()).join(id.exe_name()));
+        candidates.push(lab.join(id.name()).join(id.exe_name()));
+    }
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if let Some(dir) = cur_exe.parent() {
+            candidates.push(dir.join(id.exe_name()));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join(id.name()).join(id.exe_name()));
+                // Geliştirme çalışma dizini yedeği (../AnvilGrid/target/release/AnvilGrid.exe)
+                if let Some(root) = parent.parent() {
+                    candidates.push(
+                        root.join(id.name())
+                            .join("target")
+                            .join("release")
+                            .join(id.exe_name()),
+                    );
+                }
+            }
+        }
+    }
+
+    let reg_ver = read_inno_registry_info(id).and_then(|(_, v)| v);
+    for cand in candidates {
+        if cand.is_file() {
+            return Some(InstalledInfo {
+                exe_path: cand,
+                version: reg_ver,
+            });
+        }
+    }
+    None
+}
+
+/// Uygulamayı isteğe bağlı dosya argümanıyla başlatır.
+pub fn launch_app(exe_path: &Path, file_arg: Option<&Path>) -> Result<(), String> {
+    if !exe_path.is_file() {
+        return Err(format!("Uygulama bulunamadı: {}", exe_path.display()));
+    }
+    let mut cmd = Command::new(exe_path);
+    if let Some(dir) = exe_path.parent() {
+        cmd.current_dir(dir);
+    }
+    if let Some(file) = file_arg {
+        cmd.arg(file);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Uygulama başlatılamadı: {}", e))
+}
+
+/// Dosyayı Windows Gezgini'nde seçili olarak gösterir.
+pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("explorer.exe");
+        if path.is_file() {
+            cmd.arg(format!("/select,{}", path.display()));
+        } else if let Some(parent) = path.parent() {
+            cmd.arg(parent);
+        } else {
+            cmd.arg(path);
+        }
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Gezgin açılamadı: {}", e))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Bir klasörü Windows Gezgini'nde açar.
+pub fn open_folder(dir: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("explorer.exe");
+        cmd.arg(dir);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Klasör açılamadı: {}", e))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+/// Harici bir URL'yi güvenli şema kontrolüyle varsayılan tarayıcıda açar.
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Yalnızca http:// ve https:// bağlantıları açılabilir.".to_string());
+    }
+    #[cfg(windows)]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Bağlantı açılamadı: {}", e))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = trimmed;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn read_inno_registry_info(id: AppId) -> Option<(PathBuf, Option<String>)> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    type Hkey = isize;
+    const HKEY_LOCAL_MACHINE: Hkey = -2147483646; // 0x80000002
+    const HKEY_CURRENT_USER: Hkey = -2147483647; // 0x80000001
+    const KEY_READ: u32 = 0x20019;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: Hkey,
+            sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut Hkey,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: Hkey,
+            value_name: *const u16,
+            reserved: *mut u32,
+            val_type: *mut u32,
+            data: *mut u8,
+            cb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: Hkey) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn query_string(hkey: Hkey, name: &str) -> Option<String> {
+        let wname = to_wide(name);
+        let mut val_type: u32 = 0;
+        let mut cb_data: u32 = 0;
+        let rc = RegQueryValueExW(
+            hkey,
+            wname.as_ptr(),
+            std::ptr::null_mut(),
+            &mut val_type,
+            std::ptr::null_mut(),
+            &mut cb_data,
+        );
+        if rc != 0 || (val_type != REG_SZ && val_type != REG_EXPAND_SZ) || cb_data < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (cb_data as usize + 1) / 2];
+        let rc2 = RegQueryValueExW(
+            hkey,
+            wname.as_ptr(),
+            std::ptr::null_mut(),
+            &mut val_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut cb_data,
+        );
+        if rc2 != 0 {
+            return None;
+        }
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        let s = String::from_utf16_lossy(&buf).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
+    let guid = id.inno_app_guid()?;
+    let subkeys = [
+        (
+            HKEY_LOCAL_MACHINE,
+            format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{}", guid),
+        ),
+        (
+            HKEY_CURRENT_USER,
+            format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{}", guid),
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            format!(
+                r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\{}",
+                guid
+            ),
+        ),
+    ];
+
+    for (root, sub) in subkeys {
+        let wsub = to_wide(&sub);
+        let mut hkey: Hkey = 0;
+        let rc = unsafe { RegOpenKeyExW(root, wsub.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if rc == 0 && hkey != 0 {
+            let loc = unsafe { query_string(hkey, "InstallLocation") };
+            let ver = unsafe { query_string(hkey, "DisplayVersion") };
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            if let Some(dir_str) = loc {
+                let p = PathBuf::from(dir_str.trim_matches('"'));
+                if p.exists() {
+                    return Some((p, ver));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn read_inno_registry_info(_id: AppId) -> Option<(PathBuf, Option<String>)> {
+    None
+}

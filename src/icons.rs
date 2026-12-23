@@ -1,0 +1,119 @@
+//! Saf anti-aliased vektör arayüz simgeleri (emoji kullanılmaz — UI/UX Pro Max uyumlu).
+
+use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Stroke, Vec2};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Home,
+    Apps,
+    Clock,
+    Settings,
+    Search,
+    Refresh,
+    Folder,
+    Pin,
+    PinFilled,
+    ThemeSun,
+    ThemeMoon,
+    Play,
+}
+
+pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height());
+    let u = s / 16.0;
+    let st = Stroke::new((1.4 * u).clamp(1.2, 2.0), color);
+    let p = |dx: f32, dy: f32| Pos2::new(c.x + dx * u, c.y + dy * u);
+
+    match icon {
+        Icon::Home => {
+            painter.line_segment([p(-6.0, -0.5), p(0.0, -6.0)], st);
+            painter.line_segment([p(0.0, -6.0), p(6.0, -0.5)], st);
+            painter.line_segment([p(-4.5, -1.5), p(-4.5, 5.5)], st);
+            painter.line_segment([p(4.5, -1.5), p(4.5, 5.5)], st);
+            painter.line_segment([p(-4.5, 5.5), p(4.5, 5.5)], st);
+            let door = Rect::from_min_max(p(-1.5, 1.2), p(1.5, 5.5));
+            painter.rect_stroke(door, 0.0, st, egui::StrokeKind::Inside);
+        }
+        Icon::Apps => {
+            for (gx, gy) in [(-5.2, -5.2), (1.0, -5.2), (-5.2, 1.0), (1.0, 1.0)] {
+                let r = Rect::from_min_size(p(gx, gy), Vec2::splat(4.4 * u));
+                painter.rect_stroke(r, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+            }
+        }
+        Icon::Clock => {
+            painter.circle_stroke(c, 5.6 * u, st);
+            painter.line_segment([c, p(0.0, -3.2)], st);
+            painter.line_segment([c, p(2.6, 1.4)], st);
+        }
+        Icon::Settings => {
+            painter.circle_stroke(c, 2.4 * u, st);
+            painter.circle_stroke(c, 5.0 * u, Stroke::new((1.2 * u).clamp(1.0, 1.6), color));
+            for i in 0..8 {
+                let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (sn, cs) = ang.sin_cos();
+                painter.line_segment(
+                    [p(cs * 4.8, sn * 4.8), p(cs * 6.4, sn * 6.4)],
+                    Stroke::new((1.5 * u).clamp(1.2, 2.0), color),
+                );
+            }
+        }
+        Icon::Search => {
+            painter.circle_stroke(p(-1.2, -1.2), 4.2 * u, st);
+            painter.line_segment([p(2.0, 2.0), p(5.6, 5.6)], Stroke::new((1.7 * u).clamp(1.3, 2.2), color));
+        }
+        Icon::Refresh => {
+            let r = 4.8 * u;
+            let pts: Vec<Pos2> = (0..=18)
+                .map(|i| {
+                    let a = -0.35 + (i as f32 / 18.0) * (std::f32::consts::TAU * 0.78);
+                    Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r)
+                })
+                .collect();
+            for w in pts.windows(2) {
+                painter.line_segment([w[0], w[1]], st);
+            }
+            if let Some(&end) = pts.last() {
+                painter.line_segment([end, Pos2::new(end.x - 3.2 * u, end.y - 1.2 * u)], st);
+                painter.line_segment([end, Pos2::new(end.x + 1.2 * u, end.y - 3.2 * u)], st);
+            }
+        }
+        Icon::Folder => {
+            let body = Rect::from_min_max(p(-6.0, -2.5), p(6.0, 5.0));
+            painter.rect_stroke(body, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+            painter.line_segment([p(-6.0, -2.5), p(-6.0, -4.8)], st);
+            painter.line_segment([p(-6.0, -4.8), p(-1.2, -4.8)], st);
+            painter.line_segment([p(-1.2, -4.8), p(0.4, -2.5)], st);
+        }
+        Icon::Pin => {
+            painter.line_segment([p(-3.2, -5.0), p(3.2, -5.0)], st);
+            painter.line_segment([p(-2.2, -5.0), p(-2.2, 0.5)], st);
+            painter.line_segment([p(2.2, -5.0), p(2.2, 0.5)], st);
+            painter.line_segment([p(-4.2, 0.8), p(4.2, 0.8)], st);
+            painter.line_segment([p(0.0, 0.8), p(0.0, 6.0)], st);
+        }
+        Icon::PinFilled => {
+            let body = Rect::from_min_max(p(-2.6, -5.0), p(2.6, 0.8));
+            painter.rect_filled(body, CornerRadius::same(1), color);
+            painter.line_segment([p(-4.2, 0.8), p(4.2, 0.8)], st);
+            painter.line_segment([p(0.0, 0.8), p(0.0, 6.0)], st);
+        }
+        Icon::ThemeSun => {
+            painter.circle_stroke(c, 2.8 * u, st);
+            for i in 0..8 {
+                let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (sn, cs) = ang.sin_cos();
+                painter.line_segment([p(cs * 4.5, sn * 4.5), p(cs * 6.2, sn * 6.2)], st);
+            }
+        }
+        Icon::ThemeMoon => {
+            painter.circle_stroke(p(-0.5, 0.0), 4.8 * u, st);
+            painter.line_segment([p(1.5, -3.5), p(0.0, 0.0)], st);
+            painter.line_segment([p(0.0, 0.0), p(2.2, 3.6)], st);
+        }
+        Icon::Play => {
+            let pts = vec![p(-3.2, -4.8), p(5.0, 0.0), p(-3.2, 4.8)];
+            painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+    }
+}
