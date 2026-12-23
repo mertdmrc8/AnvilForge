@@ -1,4 +1,4 @@
-# Anvil Forge v1.3.1
+# Anvil Forge v1.4.0
 
 **AnvilGrid**, **AnvilWrite** ve **AnvilPress** uygulamalarını tek merkezden başlatan, kuran, güncelleyen ve temalarını eşitleyen saf Native Rust (`eframe`/`egui`/`glow`) başlatıcı ve paket yöneticisi.
 

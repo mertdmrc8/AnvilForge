@@ -1444,77 +1444,9 @@ impl AnvilForgeApp {
                         });
                     }
                 });
-
-                // Hızlı Şablonlar şeridi (tek tıkla hazır belge veya tablo başlat)
-                ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
-                    ui.label(
-                        egui::RichText::new("Hızlı Şablon:")
-                            .font(bold_font(10.8))
-                            .color(pal.text_muted),
-                    );
-                    let mut picked_tpl: Option<QuickTemplate> = None;
-                    for &tpl in QuickTemplate::ALL {
-                        let dot_col = match tpl.app() {
-                            AppId::AnvilGrid => pal.grid_green_bright,
-                            AppId::AnvilWrite => pal.write_blue_bright,
-                            AppId::AnvilPress => pal.press_violet_bright,
-                        };
-                        let g = ui.painter().layout_no_wrap(
-                            tpl.label_tr().to_string(),
-                            regular_font(10.8),
-                            pal.text_primary,
-                        );
-                        let pill_w = g.size().x + 26.0;
-                        let (r, resp) =
-                            ui.allocate_exact_size(Vec2::new(pill_w, 24.0), Sense::click());
-                        if resp.hovered() {
-                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        let bg = if resp.hovered() {
-                            pal.btn_hover_bg
-                        } else {
-                            pal.input_bg
-                        };
-                        ui.painter()
-                            .rect_filled(r, CornerRadius::same(12), bg);
-                        ui.painter().rect_stroke(
-                            r,
-                            CornerRadius::same(12),
-                            Stroke::new(1.0_f32, if resp.hovered() { dot_col } else { pal.border }),
-                            egui::StrokeKind::Inside,
-                        );
-                        ui.painter().circle_filled(
-                            Pos2::new(r.min.x + 10.0, r.center().y),
-                            3.2,
-                            dot_col,
-                        );
-                        ui.painter().text(
-                            Pos2::new(r.min.x + 18.0, r.center().y),
-                            Align2::LEFT_CENTER,
-                            tpl.label_tr(),
-                            regular_font(10.8),
-                            pal.text_primary,
-                        );
-                        if resp
-                            .on_hover_text(format!(
-                                "{} uygulamasını '{}' şablonuyla başlat",
-                                tpl.app().name(),
-                                tpl.label_tr()
-                            ))
-                            .clicked()
-                        {
-                            picked_tpl = Some(tpl);
-                        }
-                    }
-                    if let Some(tpl) = picked_tpl {
-                        self.launch_quick_template(ctx, tpl);
-                    }
-                });
             });
 
-        ui.add_space(18.0);
+        ui.add_space(16.0);
 
         // 2. Duyarlı Uygulama Kartları (3 / 2 / 1 sütun, sıfır çakışma, eşit yükseklik)
         ui.label(
@@ -1571,6 +1503,131 @@ impl AnvilForgeApp {
             if let Err(e) = open_folder(&dir) {
                 self.status_banner = Some((e, true));
             }
+        }
+
+        ui.add_space(8.0);
+
+        // 2b. Görsel Önizlemeli Hızlı Şablonlar Galerisi (duyarlı 5 / 3 / 2 sütun!)
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Hızlı Şablonlar")
+                    .font(bold_font(13.5))
+                    .color(pal.text_primary),
+            );
+            ui.label(
+                egui::RichText::new("• Tek tıkla hazır belge veya tablo başlatın")
+                    .font(regular_font(11.0))
+                    .color(pal.text_muted),
+            );
+        });
+        ui.add_space(8.0);
+
+        let tpl_gap = 10.0_f32;
+        let tpl_cols: usize = if avail_w >= 860.0 {
+            5
+        } else if avail_w >= 540.0 {
+            3
+        } else {
+            2
+        };
+        let tpl_card_w = ((avail_w - tpl_gap * (tpl_cols as f32 - 1.0)) / tpl_cols as f32).floor();
+        let tpl_card_h = 122.0_f32;
+        let mut picked_tpl: Option<QuickTemplate> = None;
+
+        for chunk in QuickTemplate::ALL.chunks(tpl_cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(tpl_gap, 0.0);
+                for &tpl in chunk {
+                    let brand = match tpl.app() {
+                        AppId::AnvilGrid => pal.grid_green_bright,
+                        AppId::AnvilWrite => pal.write_blue_bright,
+                        AppId::AnvilPress => pal.press_violet_bright,
+                    };
+                    let (r, resp) = ui.allocate_exact_size(
+                        Vec2::new(tpl_card_w, tpl_card_h),
+                        Sense::click(),
+                    );
+                    let hov = resp.hovered();
+                    if hov {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let fill = if hov {
+                        if pal.dark {
+                            Color32::from_rgb(
+                                pal.card_bg.r().saturating_add(8),
+                                pal.card_bg.g().saturating_add(8),
+                                pal.card_bg.b().saturating_add(10),
+                            )
+                        } else {
+                            Color32::from_rgb(248, 250, 255)
+                        }
+                    } else {
+                        pal.card_bg
+                    };
+                    ui.painter()
+                        .rect_filled(r, CornerRadius::same(9), fill);
+                    ui.painter().rect_stroke(
+                        r,
+                        CornerRadius::same(9),
+                        Stroke::new(if hov { 1.5_f32 } else { 1.0_f32 }, if hov { brand } else { pal.border }),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    let stage_r = Rect::from_min_max(
+                        Pos2::new(r.min.x + 8.0, r.min.y + 8.0),
+                        Pos2::new(r.max.x - 8.0, r.min.y + 74.0),
+                    );
+                    ui.painter().rect_filled(
+                        stage_r,
+                        CornerRadius::same(6),
+                        if pal.dark {
+                            Color32::from_rgb(20, 23, 30)
+                        } else {
+                            Color32::from_rgb(236, 240, 247)
+                        },
+                    );
+                    paint_template_mini_preview(ui.painter(), stage_r, tpl, brand);
+
+                    let clip = ui.painter().with_clip_rect(Rect::from_min_max(
+                        Pos2::new(r.min.x + 8.0, stage_r.max.y + 4.0),
+                        Pos2::new(r.max.x - 8.0, r.max.y - 6.0),
+                    ));
+                    clip.text(
+                        Pos2::new(r.min.x + 10.0, stage_r.max.y + 15.0),
+                        Align2::LEFT_CENTER,
+                        tpl.label_tr(),
+                        bold_font(11.3),
+                        pal.text_primary,
+                    );
+                    clip.circle_filled(
+                        Pos2::new(r.min.x + 14.0, stage_r.max.y + 32.0),
+                        3.2,
+                        brand,
+                    );
+                    clip.text(
+                        Pos2::new(r.min.x + 22.0, stage_r.max.y + 32.0),
+                        Align2::LEFT_CENTER,
+                        tpl.app().name(),
+                        regular_font(10.0),
+                        pal.text_muted,
+                    );
+
+                    if resp
+                        .on_hover_text(format!(
+                            "{} uygulamasını '{}' şablonuyla hemen başlat",
+                            tpl.app().name(),
+                            tpl.label_tr()
+                        ))
+                        .clicked()
+                    {
+                        picked_tpl = Some(tpl);
+                    }
+                }
+            });
+            ui.add_space(tpl_gap);
+        }
+        if let Some(tpl) = picked_tpl {
+            self.launch_quick_template(ctx, tpl);
         }
 
         ui.add_space(8.0);
@@ -3121,4 +3178,205 @@ fn read_rss_mb() -> f64 {
     memory_stats::memory_stats()
         .map(|m| m.physical_mem as f64 / (1024.0 * 1024.0))
         .unwrap_or(0.0)
+}
+
+/// Her hızlı şablon kartı için yüksek kontrastlı minyatür belge / tablo görsel önizlemesi çizer.
+fn paint_template_mini_preview(
+    painter: &egui::Painter,
+    stage: Rect,
+    tpl: QuickTemplate,
+    accent: Color32,
+) {
+    let is_sheet = matches!(tpl, QuickTemplate::BudgetSheet | QuickTemplate::InvoiceSheet);
+    let (pw, ph) = if is_sheet {
+        ((stage.width() - 16.0).clamp(64.0, 118.0), stage.height() - 10.0)
+    } else {
+        let h = stage.height() - 8.0;
+        ((h * 0.74).clamp(40.0, stage.width() - 14.0), h)
+    };
+    let paper = Rect::from_center_size(stage.center(), Vec2::new(pw, ph));
+    let shadow = paper.translate(Vec2::new(1.5, 2.0));
+    painter.rect_filled(
+        shadow,
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 55),
+    );
+    painter.rect_filled(paper, CornerRadius::same(3), Color32::from_rgb(252, 253, 255));
+    painter.rect_stroke(
+        paper,
+        CornerRadius::same(3),
+        Stroke::new(0.8_f32, Color32::from_rgb(203, 213, 225)),
+        egui::StrokeKind::Inside,
+    );
+
+    let ink = Color32::from_rgb(51, 65, 85);
+    let muted = Color32::from_rgb(148, 163, 184);
+    let faint = Color32::from_rgb(216, 224, 235);
+    let line = |x0: f32, y: f32, x1: f32, h: f32, col: Color32| {
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(paper.min.x + paper.width() * x0, paper.min.y + paper.height() * y),
+                Pos2::new(
+                    paper.min.x + paper.width() * x1,
+                    paper.min.y + paper.height() * y + h,
+                ),
+            ),
+            CornerRadius::same(1),
+            col,
+        );
+    };
+
+    match tpl {
+        QuickTemplate::AcademicArticle => {
+            // Ortalanmış akademik başlık + özet bloğu + 2 sütunlu makale gövdesi
+            line(0.18, 0.12, 0.82, 3.2, accent);
+            line(0.30, 0.21, 0.70, 1.8, muted);
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(paper.min.x + paper.width() * 0.12, paper.min.y + paper.height() * 0.30),
+                    Pos2::new(paper.min.x + paper.width() * 0.88, paper.min.y + paper.height() * 0.44),
+                ),
+                CornerRadius::same(1),
+                Color32::from_rgb(236, 243, 255),
+            );
+            line(0.16, 0.34, 0.84, 1.5, muted);
+            line(0.16, 0.39, 0.72, 1.5, muted);
+            for row in 0..4 {
+                let y = 0.52 + row as f32 * 0.10;
+                line(0.12, y, 0.46, 1.6, if row == 0 { ink } else { muted });
+                line(0.54, y, 0.88, 1.6, if row == 0 { ink } else { muted });
+            }
+        }
+        QuickTemplate::ResumeCv => {
+            // Sol koyu lacivert profil sütunu + sağ deneyim satırları
+            let side_r = Rect::from_min_max(
+                paper.min,
+                Pos2::new(paper.min.x + paper.width() * 0.34, paper.max.y),
+            );
+            painter.rect_filled(
+                side_r,
+                CornerRadius {
+                    nw: 3,
+                    sw: 3,
+                    ne: 0,
+                    se: 0,
+                },
+                Color32::from_rgb(30, 48, 86),
+            );
+            painter.circle_filled(
+                Pos2::new(side_r.center().x, paper.min.y + paper.height() * 0.24),
+                (side_r.width() * 0.28).max(3.5),
+                Color32::from_rgb(147, 197, 253),
+            );
+            line(0.06, 0.46, 0.28, 1.5, Color32::from_rgb(191, 219, 254));
+            line(0.06, 0.56, 0.26, 1.4, Color32::from_rgb(148, 163, 184));
+            line(0.06, 0.65, 0.24, 1.4, Color32::from_rgb(148, 163, 184));
+            line(0.42, 0.14, 0.86, 3.2, ink);
+            line(0.42, 0.25, 0.72, 1.6, accent);
+            for row in 0..4 {
+                let y = 0.40 + row as f32 * 0.13;
+                line(0.42, y, 0.88, 1.6, if row % 2 == 0 { ink } else { muted });
+            }
+        }
+        QuickTemplate::Petition => {
+            // Resmi kurum başlığı + sağ tarih + girintili paragraflar + sağ alt imza
+            line(0.24, 0.12, 0.76, 2.8, ink);
+            line(0.62, 0.23, 0.88, 1.6, accent);
+            line(0.18, 0.35, 0.86, 1.6, muted);
+            line(0.12, 0.44, 0.88, 1.6, muted);
+            line(0.12, 0.53, 0.82, 1.6, muted);
+            line(0.18, 0.64, 0.80, 1.6, muted);
+            line(0.58, 0.80, 0.86, 2.0, ink);
+            line(0.64, 0.87, 0.82, 1.4, muted);
+        }
+        QuickTemplate::BudgetSheet => {
+            // Yeşil başlık satırlı 4 sütunlu bütçe ızgarası + alt toplam vurgusu
+            let hdr = Rect::from_min_max(
+                Pos2::new(paper.min.x + 3.0, paper.min.y + 3.0),
+                Pos2::new(paper.max.x - 3.0, paper.min.y + 12.0),
+            );
+            painter.rect_filled(hdr, CornerRadius::same(1), Color32::from_rgb(22, 132, 74));
+            let rows = 4;
+            let cols = 4;
+            let top_y = hdr.max.y + 2.0;
+            let bot_y = paper.max.y - 4.0;
+            let rh = (bot_y - top_y) / rows as f32;
+            let cw = (paper.width() - 6.0) / cols as f32;
+            // Son satır yeşil toplam bandı
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(paper.min.x + 3.0, bot_y - rh),
+                    Pos2::new(paper.max.x - 3.0, bot_y),
+                ),
+                0.0,
+                Color32::from_rgb(220, 247, 232),
+            );
+            for r in 0..=rows {
+                let y = top_y + r as f32 * rh;
+                painter.line_segment(
+                    [Pos2::new(paper.min.x + 3.0, y), Pos2::new(paper.max.x - 3.0, y)],
+                    Stroke::new(0.7_f32, faint),
+                );
+            }
+            for c in 0..=cols {
+                let x = paper.min.x + 3.0 + c as f32 * cw;
+                painter.line_segment(
+                    [Pos2::new(x, top_y), Pos2::new(x, bot_y)],
+                    Stroke::new(0.7_f32, faint),
+                );
+            }
+            for r in 0..3 {
+                let y = top_y + (r as f32 + 0.35) * rh;
+                painter.rect_filled(
+                    Rect::from_min_size(Pos2::new(paper.min.x + 6.0, y), Vec2::new(cw * 0.72, 2.0)),
+                    0.0,
+                    muted,
+                );
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(paper.min.x + 6.0 + cw * 2.0, y),
+                        Vec2::new(cw * 0.62, 2.0),
+                    ),
+                    0.0,
+                    accent,
+                );
+            }
+        }
+        QuickTemplate::InvoiceSheet => {
+            // Mavi fatura başlığı + kalem tablosu + sağ alt KDV/Genel Toplam kutusu
+            let hdr = Rect::from_min_max(
+                Pos2::new(paper.min.x + 3.0, paper.min.y + 3.0),
+                Pos2::new(paper.max.x - 3.0, paper.min.y + 13.0),
+            );
+            painter.rect_filled(hdr, CornerRadius::same(1), Color32::from_rgb(24, 90, 189));
+            let top_y = hdr.max.y + 3.0;
+            for r in 0..3 {
+                let y = top_y + r as f32 * 8.5;
+                painter.line_segment(
+                    [Pos2::new(paper.min.x + 4.0, y + 6.0), Pos2::new(paper.max.x - 4.0, y + 6.0)],
+                    Stroke::new(0.7_f32, faint),
+                );
+                painter.rect_filled(
+                    Rect::from_min_size(Pos2::new(paper.min.x + 6.0, y + 1.5), Vec2::new(paper.width() * 0.42, 2.2)),
+                    0.0,
+                    muted,
+                );
+                painter.rect_filled(
+                    Rect::from_min_size(Pos2::new(paper.max.x - 24.0, y + 1.5), Vec2::new(16.0, 2.2)),
+                    0.0,
+                    ink,
+                );
+            }
+            let tot_r = Rect::from_min_max(
+                Pos2::new(paper.center().x, paper.max.y - 12.0),
+                Pos2::new(paper.max.x - 4.0, paper.max.y - 4.0),
+            );
+            painter.rect_filled(tot_r, CornerRadius::same(1), Color32::from_rgb(219, 234, 254));
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(tot_r.min.x + 4.0, tot_r.center().y - 1.2), Vec2::new(tot_r.width() - 8.0, 2.4)),
+                0.0,
+                Color32::from_rgb(24, 90, 189),
+            );
+        }
+    }
 }
