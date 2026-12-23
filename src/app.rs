@@ -17,8 +17,9 @@ use egui::{
 };
 
 use crate::catalog::{
-    detect_installed_app, fold_turkish_search, is_newer_version, launch_app, open_external_url,
-    open_folder, reveal_in_explorer, route_file_to_app, AppEntry, AppId,
+    detect_installed_app, fold_turkish_search, is_newer_version, launch_app,
+    launch_app_with_template, open_external_url, open_folder, reveal_in_explorer,
+    route_file_to_app, AppEntry, AppId, QuickTemplate,
 };
 use crate::icons::{paint_icon, Icon};
 use crate::recent::{
@@ -31,10 +32,11 @@ use crate::theme::{
     regular_font, ForgePalette, ThemeMode,
 };
 use crate::updater::{
-    check_all_releases_async, cleanup_old_binary, download_and_install_async, ForgeBgEvent,
-    RepoRelease, UpdateTarget, CURRENT_VERSION,
+    check_all_releases_async, cleanup_old_binary, download_and_install_async, uninstall_app_async,
+    ForgeBgEvent, RepoRelease, UpdateTarget, CURRENT_VERSION,
 };
 use crate::win_chrome;
+use crate::win_tray::{self, SystemTrayHandle, TrayCommand};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NavTab {
@@ -86,6 +88,7 @@ pub struct AnvilForgeApp {
     pub check_had_error: bool,
     pub update_queue: VecDeque<UpdateTarget>,
     pub status_banner: Option<(String, bool)>,
+    pub confirm_uninstall: Option<AppId>,
 
     pub command_palette_open: bool,
     pub command_query: String,
@@ -93,10 +96,18 @@ pub struct AnvilForgeApp {
 
     pub ram_mb: f64,
     last_ram_poll: Instant,
+    last_bg_update_poll: Instant,
     applied_theme: Option<ThemeMode>,
 
     bg_tx: Sender<ForgeBgEvent>,
     bg_rx: Receiver<ForgeBgEvent>,
+
+    tray_tx: Sender<TrayCommand>,
+    tray_rx: Receiver<TrayCommand>,
+    tray_handle: Option<SystemTrayHandle>,
+    pub allow_quit_from_tray: bool,
+    pub hidden_in_tray: bool,
+    pending_start_minimized: bool,
 
     forge_tex: Option<TextureHandle>,
     app_textures: HashMap<AppId, TextureHandle>,
@@ -117,14 +128,28 @@ pub struct AnvilForgeApp {
 }
 
 impl AnvilForgeApp {
+    #[allow(dead_code)]
     pub fn new(ctx: &egui::Context) -> Self {
+        Self::new_with_opts(ctx, false)
+    }
+
+    pub fn new_with_opts(ctx: &egui::Context, start_minimized: bool) -> Self {
         crate::fonts::init_system_fonts(ctx);
         cleanup_old_binary();
 
-        let settings = ForgeSettings::load();
+        let mut settings = ForgeSettings::load();
+        if !cfg!(test) {
+            settings.start_with_windows = win_tray::is_windows_autostart_enabled();
+        }
         apply_forge_theme(ctx, settings.theme);
 
         let (bg_tx, bg_rx) = mpsc::channel();
+        let (tray_tx, tray_rx) = mpsc::channel();
+        let tray_handle = if !cfg!(test) && settings.minimize_to_tray {
+            Some(SystemTrayHandle::start(tray_tx.clone(), ctx.clone()))
+        } else {
+            None
+        };
         let mut app = Self {
             settings,
             active_tab: NavTab::Home,
@@ -139,14 +164,22 @@ impl AnvilForgeApp {
             check_had_error: false,
             update_queue: VecDeque::new(),
             status_banner: None,
+            confirm_uninstall: None,
             command_palette_open: false,
             command_query: String::new(),
             command_selected: 0,
             ram_mb: read_rss_mb(),
             last_ram_poll: Instant::now(),
+            last_bg_update_poll: Instant::now(),
             applied_theme: None,
             bg_tx,
             bg_rx,
+            tray_tx,
+            tray_rx,
+            tray_handle,
+            allow_quit_from_tray: false,
+            hidden_in_tray: false,
+            pending_start_minimized: start_minimized && !cfg!(test),
             forge_tex: None,
             app_textures: HashMap::new(),
             last_top_bar_bounds: (0.0, 1140.0),
@@ -161,6 +194,82 @@ impl AnvilForgeApp {
             app.trigger_update_check(ctx);
         }
         app
+    }
+
+    fn sync_tray_handle(&mut self, ctx: &egui::Context) {
+        if cfg!(test) {
+            return;
+        }
+        if self.settings.minimize_to_tray {
+            if self.tray_handle.is_none() {
+                self.tray_handle = Some(SystemTrayHandle::start(
+                    self.tray_tx.clone(),
+                    ctx.clone(),
+                ));
+            }
+        } else {
+            self.tray_handle = None;
+            self.hidden_in_tray = false;
+        }
+    }
+
+    pub fn launch_quick_template(&mut self, ctx: &egui::Context, tpl: QuickTemplate) {
+        let id = tpl.app();
+        let exe = self
+            .app_entry(id)
+            .and_then(|a| a.installed.as_ref().map(|i| i.exe_path.clone()));
+        let Some(exe_path) = exe else {
+            self.status_banner = Some((
+                format!(
+                    "{} şablonu için önce {} uygulamasını kurun (Uygulamalar sekmesi).",
+                    tpl.label_tr(),
+                    id.name()
+                ),
+                true,
+            ));
+            self.active_tab = NavTab::Apps;
+            return;
+        };
+        match launch_app_with_template(&exe_path, tpl.cli_slug()) {
+            Ok(()) => {
+                self.status_banner = Some((
+                    format!("{} — '{}' şablonu ile başlatıldı.", id.name(), tpl.label_tr()),
+                    false,
+                ));
+                if self.settings.minimize_on_launch {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+            }
+            Err(e) => {
+                self.status_banner = Some((e, true));
+            }
+        }
+    }
+
+    pub fn start_uninstall(&mut self, ctx: &egui::Context, id: AppId) {
+        self.confirm_uninstall = None;
+        if self.is_any_install_busy() {
+            self.status_banner = Some((
+                "Devam eden bir kurulum veya kaldırma işlemi var; bitmesini bekleyin.".to_string(),
+                true,
+            ));
+            return;
+        }
+        let uninst = self
+            .app_entry(id)
+            .and_then(|a| a.installed.as_ref())
+            .and_then(|i| i.uninstaller_path.clone());
+        let Some(path) = uninst else {
+            self.status_banner = Some((
+                format!("{} için kaldırıcı (unins000.exe) bulunamadı.", id.name()),
+                true,
+            ));
+            return;
+        };
+        if let Some(e) = self.app_entry_mut(id) {
+            e.busy_status = Some("Kaldırılıyor...".to_string());
+        }
+        uninstall_app_async(id, path, self.bg_tx.clone(), ctx.clone());
     }
 
     pub fn palette(&self) -> ForgePalette {
@@ -508,6 +617,16 @@ impl AnvilForgeApp {
                         launch_next_queued = true;
                     }
                 }
+                ForgeBgEvent::UninstallFinished { id } => {
+                    if let Some(e) = self.app_entry_mut(id) {
+                        e.busy_status = None;
+                    }
+                    self.refresh_local_state();
+                    self.status_banner = Some((
+                        format!("{} kaldırma işlemi tamamlandı.", id.name()),
+                        false,
+                    ));
+                }
                 ForgeBgEvent::InstallError { target, error } => {
                     match target {
                         UpdateTarget::Forge => self.forge_busy = None,
@@ -533,6 +652,17 @@ impl AnvilForgeApp {
                     format!("{} yeni güncelleme bulundu.", upd),
                     false,
                 ));
+                if self.hidden_in_tray {
+                    if let Some(ref tray) = self.tray_handle {
+                        tray.show_balloon(
+                            "Anvil Forge — Güncelleme Hazır",
+                            &format!(
+                                "{} yeni güncelleme mevcut. Yüklemek için tepsi simgesine tıklayın.",
+                                upd
+                            ),
+                        );
+                    }
+                }
             }
         }
 
@@ -540,6 +670,58 @@ impl AnvilForgeApp {
             if let Some(next_target) = self.update_queue.pop_front() {
                 self.start_install_or_update(ctx, next_target);
             }
+        }
+    }
+
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        if self.pending_start_minimized {
+            self.pending_start_minimized = false;
+            if self.settings.minimize_to_tray {
+                self.hidden_in_tray = true;
+                win_tray::hide_main_window();
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+        }
+
+        while let Ok(cmd) = self.tray_rx.try_recv() {
+            match cmd {
+                TrayCommand::ShowWindow => {
+                    self.hidden_in_tray = false;
+                    win_tray::show_and_focus_main_window();
+                }
+                TrayCommand::NewGrid => {
+                    self.launch_app_by_id(ctx, AppId::AnvilGrid, None);
+                }
+                TrayCommand::NewWrite => {
+                    self.launch_app_by_id(ctx, AppId::AnvilWrite, None);
+                }
+                TrayCommand::CheckUpdates => {
+                    self.trigger_update_check(ctx);
+                }
+                TrayCommand::Quit => {
+                    self.allow_quit_from_tray = true;
+                    self.hidden_in_tray = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.settings.minimize_to_tray
+            && !self.allow_quit_from_tray
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hidden_in_tray = true;
+            win_tray::hide_main_window();
+        }
+
+        if self.hidden_in_tray
+            && self.settings.auto_check_updates
+            && self.last_bg_update_poll.elapsed().as_secs() >= 1800
+        {
+            self.last_bg_update_poll = Instant::now();
+            self.trigger_update_check(ctx);
         }
     }
 
@@ -603,6 +785,7 @@ impl AnvilForgeApp {
         }
 
         self.ensure_textures(ctx);
+        self.poll_tray(ctx);
         self.poll_background(ctx);
         self.handle_shortcuts(ctx);
         self.last_card_rects.clear();
@@ -1225,6 +1408,74 @@ impl AnvilForgeApp {
                         });
                     }
                 });
+
+                // Hızlı Şablonlar şeridi (tek tıkla hazır belge veya tablo başlat)
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                    ui.label(
+                        egui::RichText::new("Hızlı Şablon:")
+                            .font(bold_font(10.8))
+                            .color(pal.text_muted),
+                    );
+                    let mut picked_tpl: Option<QuickTemplate> = None;
+                    for &tpl in QuickTemplate::ALL {
+                        let dot_col = match tpl.app() {
+                            AppId::AnvilGrid => pal.grid_green_bright,
+                            AppId::AnvilWrite => pal.write_blue_bright,
+                            AppId::AnvilPress => pal.press_violet_bright,
+                        };
+                        let g = ui.painter().layout_no_wrap(
+                            tpl.label_tr().to_string(),
+                            regular_font(10.8),
+                            pal.text_primary,
+                        );
+                        let pill_w = g.size().x + 26.0;
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::new(pill_w, 24.0), Sense::click());
+                        if resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let bg = if resp.hovered() {
+                            pal.btn_hover_bg
+                        } else {
+                            pal.input_bg
+                        };
+                        ui.painter()
+                            .rect_filled(r, CornerRadius::same(12), bg);
+                        ui.painter().rect_stroke(
+                            r,
+                            CornerRadius::same(12),
+                            Stroke::new(1.0_f32, if resp.hovered() { dot_col } else { pal.border }),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().circle_filled(
+                            Pos2::new(r.min.x + 10.0, r.center().y),
+                            3.2,
+                            dot_col,
+                        );
+                        ui.painter().text(
+                            Pos2::new(r.min.x + 18.0, r.center().y),
+                            Align2::LEFT_CENTER,
+                            tpl.label_tr(),
+                            regular_font(10.8),
+                            pal.text_primary,
+                        );
+                        if resp
+                            .on_hover_text(format!(
+                                "{} uygulamasını '{}' şablonuyla başlat",
+                                tpl.app().name(),
+                                tpl.label_tr()
+                            ))
+                            .clicked()
+                        {
+                            picked_tpl = Some(tpl);
+                        }
+                    }
+                    if let Some(tpl) = picked_tpl {
+                        self.launch_quick_template(ctx, tpl);
+                    }
+                });
             });
 
         ui.add_space(18.0);
@@ -1677,8 +1928,58 @@ impl AnvilForgeApp {
                                     .clicked()
                                 {
                                     self.start_install_or_update(ctx, UpdateTarget::App(entry.id));
+                                } else if entry.installed.is_some()
+                                    && fluent_secondary_btn(ui, pal, "Onar / Yeniden Kur", 128.0)
+                                        .clicked()
+                                {
+                                    self.start_install_or_update(ctx, UpdateTarget::App(entry.id));
                                 }
                             });
+                            if entry
+                                .installed
+                                .as_ref()
+                                .and_then(|i| i.uninstaller_path.as_ref())
+                                .is_some()
+                            {
+                                if self.confirm_uninstall == Some(entry.id) {
+                                    ui.add_enabled_ui(!any_busy, |ui| {
+                                        if fluent_primary_btn_colored(
+                                            ui,
+                                            pal.danger_red,
+                                            "Kaldırmayı Onayla",
+                                            124.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.start_uninstall(ctx, entry.id);
+                                        }
+                                    });
+                                    if fluent_secondary_btn(ui, pal, "İptal", 64.0).clicked() {
+                                        self.confirm_uninstall = None;
+                                    }
+                                } else {
+                                    ui.add_enabled_ui(!any_busy && entry.busy_status.is_none(), |ui| {
+                                        let btn = egui::Button::new(
+                                            egui::RichText::new("Kaldır")
+                                                .font(regular_font(11.5))
+                                                .color(pal.danger_red),
+                                        )
+                                        .fill(pal.input_bg)
+                                        .stroke(Stroke::new(1.0_f32, pal.danger_red.gamma_multiply(0.55)))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .min_size(Vec2::new(68.0, 28.0));
+                                        let r = ui.add(btn);
+                                        if r.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if r.on_hover_text("Uygulamanın kaldırıcısını (unins000.exe) çalıştır")
+                                            .clicked()
+                                        {
+                                            self.confirm_uninstall = Some(entry.id);
+                                        }
+                                    });
+                                }
+                            }
                             if fluent_secondary_btn(ui, pal, "Özel Yol Seç...", 110.0).clicked() {
                                 if let Some(p) = rfd::FileDialog::new()
                                     .set_title(format!(
@@ -2275,6 +2576,56 @@ impl AnvilForgeApp {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 changed |= cb2.changed();
+
+                let mut autostart = self.settings.start_with_windows;
+                let cb3 = ui.checkbox(
+                    &mut autostart,
+                    "Windows açılışında Anvil Forge'u otomatik başlat",
+                );
+                if cb3.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if cb3.changed() {
+                    match win_tray::set_windows_autostart(autostart) {
+                        Ok(()) => {
+                            self.settings.start_with_windows = autostart;
+                            changed = true;
+                            self.status_banner = Some((
+                                if autostart {
+                                    "Windows açılışında otomatik başlatma etkinleştirildi."
+                                        .to_string()
+                                } else {
+                                    "Windows açılışında otomatik başlatma kapatıldı.".to_string()
+                                },
+                                false,
+                            ));
+                        }
+                        Err(e) => {
+                            self.status_banner = Some((e, true));
+                        }
+                    }
+                }
+
+                let cb4 = ui.checkbox(
+                    &mut self.settings.minimize_to_tray,
+                    "Kapatıldığında sistem tepsisine küçült ve arka planda güncellemeleri denetle",
+                );
+                if cb4.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if cb4.changed() {
+                    changed = true;
+                    self.sync_tray_handle(ctx);
+                    self.status_banner = Some((
+                        if self.settings.minimize_to_tray {
+                            "Sistem tepsisi modu açıldı (çıkış için tepsi simgesine sağ tıklayın)."
+                                .to_string()
+                        } else {
+                            "Sistem tepsisi modu kapatıldı.".to_string()
+                        },
+                        false,
+                    ));
+                }
                 if changed {
                     self.settings.save();
                 }
@@ -2346,6 +2697,7 @@ impl AnvilForgeApp {
         #[derive(Clone)]
         enum CmdAction {
             Launch(AppId),
+            Template(QuickTemplate),
             OpenFile(PathBuf),
             Nav(NavTab),
             Theme(ThemeMode),
@@ -2384,6 +2736,13 @@ impl AnvilForgeApp {
                 CmdAction::Nav(NavTab::Settings),
             ),
         ];
+        for &tpl in QuickTemplate::ALL {
+            items.push((
+                format!("Şablon: {}", tpl.label_tr()),
+                tpl.app().name().to_string(),
+                CmdAction::Template(tpl),
+            ));
+        }
         for &m in ThemeMode::ALL {
             items.push((
                 format!("Tema: {}", m.label_tr()),
@@ -2513,6 +2872,7 @@ impl AnvilForgeApp {
             self.command_palette_open = false;
             match act {
                 CmdAction::Launch(id) => self.launch_app_by_id(ctx, id, None),
+                CmdAction::Template(tpl) => self.launch_quick_template(ctx, tpl),
                 CmdAction::OpenFile(p) => self.open_file_routed(ctx, &p),
                 CmdAction::Nav(tab) => self.active_tab = tab,
                 CmdAction::Theme(m) => self.set_theme(ctx, m),

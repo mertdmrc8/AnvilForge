@@ -5,8 +5,8 @@ use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, Vec2};
 
 use crate::app::{truncate_ellipsis, AnvilForgeApp, NavTab};
 use crate::catalog::{
-    fold_turkish_search, is_newer_version, normalize_path_key, route_file_to_app,
-    validate_external_url, AppId,
+    find_uninstaller_near, fold_turkish_search, is_newer_version, normalize_path_key,
+    route_file_to_app, validate_external_url, AppId, QuickTemplate,
 };
 use crate::recent::{
     collect_recent_files_from_sources, filter_recent_entries, remove_recent_from_sources,
@@ -143,6 +143,27 @@ fn test_file_extension_routing_version_and_url_security_allowlist() {
     assert!(validate_external_url("https://example.com & calc.exe").is_err());
     assert!(validate_external_url("https://example.com/\ncalc").is_err());
     assert!(validate_external_url("").is_err());
+
+    // Hızlı şablonlar doğru uygulamaya ve CLI slug'ına eşlenmeli
+    assert_eq!(QuickTemplate::ALL.len(), 5);
+    assert_eq!(QuickTemplate::AcademicArticle.app(), AppId::AnvilWrite);
+    assert_eq!(QuickTemplate::AcademicArticle.cli_slug(), "academic");
+    assert_eq!(QuickTemplate::BudgetSheet.app(), AppId::AnvilGrid);
+    assert_eq!(QuickTemplate::BudgetSheet.cli_slug(), "budget");
+
+    // Kaldırıcı (unins000.exe) algılaması
+    let dir = tempfile::tempdir().unwrap();
+    let fake_exe = dir.path().join("AnvilGrid.exe");
+    std::fs::write(&fake_exe, b"exe").unwrap();
+    assert_eq!(find_uninstaller_near(&fake_exe), None);
+    let fake_unins = dir.path().join("unins000.exe");
+    std::fs::write(&fake_unins, b"unins").unwrap();
+    assert_eq!(find_uninstaller_near(&fake_exe), Some(fake_unins));
+
+    // Varsayılan ayarlar: başlangıçta otomatik başlatma ve sistem tepsisi varsayılan kapalı olmalı
+    let def = ForgeSettings::default();
+    assert!(!def.start_with_windows);
+    assert!(!def.minimize_to_tray);
 }
 
 #[test]
@@ -350,7 +371,7 @@ fn test_responsive_ui_all_tabs_themes_command_palette_and_zero_overlap() {
                 );
                 if tab == NavTab::Home {
                     assert!(
-                        !app.last_card_rects.is_empty() && app.last_card_rects[0].min.y < 360.0,
+                        !app.last_card_rects.is_empty() && app.last_card_rects[0].min.y < 430.0,
                         "Ana Sayfa uygulama kartları ekranın aşağısına itildi! width={}, first_card={:?}",
                         width,
                         app.last_card_rects.first()

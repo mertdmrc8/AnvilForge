@@ -11,6 +11,7 @@ mod settings;
 mod theme;
 mod updater;
 mod win_chrome;
+mod win_tray;
 
 use std::sync::Arc;
 
@@ -33,6 +34,7 @@ fn load_window_icon() -> Option<Arc<egui::IconData>> {
 
 fn main() -> eframe::Result<()> {
     win_chrome::init_app_user_model_id();
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("Anvil Forge v{}", updater::CURRENT_VERSION))
@@ -55,7 +57,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Anvil Forge",
         options,
-        Box::new(|cc| Ok(Box::new(AnvilForgeApp::new(&cc.egui_ctx)))),
+        Box::new(move |cc| Ok(Box::new(AnvilForgeApp::new_with_opts(&cc.egui_ctx, start_minimized)))),
     )
 }
 

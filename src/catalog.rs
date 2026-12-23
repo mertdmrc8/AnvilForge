@@ -104,6 +104,64 @@ pub struct InstalledInfo {
     pub exe_path: PathBuf,
     pub version: Option<String>,
     pub is_custom_path: bool,
+    pub uninstaller_path: Option<PathBuf>,
+}
+
+/// Ana Sayfa ve Komut Paleti için tek tıkla başlatılan hazır şablonlar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickTemplate {
+    AcademicArticle,
+    ResumeCv,
+    Petition,
+    BudgetSheet,
+    InvoiceSheet,
+}
+
+impl QuickTemplate {
+    pub const ALL: &'static [QuickTemplate] = &[
+        QuickTemplate::AcademicArticle,
+        QuickTemplate::ResumeCv,
+        QuickTemplate::Petition,
+        QuickTemplate::BudgetSheet,
+        QuickTemplate::InvoiceSheet,
+    ];
+
+    pub fn app(self) -> AppId {
+        match self {
+            Self::AcademicArticle | Self::ResumeCv | Self::Petition => AppId::AnvilWrite,
+            Self::BudgetSheet | Self::InvoiceSheet => AppId::AnvilGrid,
+        }
+    }
+
+    pub fn cli_slug(self) -> &'static str {
+        match self {
+            Self::AcademicArticle => "academic",
+            Self::ResumeCv => "cv",
+            Self::Petition => "petition",
+            Self::BudgetSheet => "budget",
+            Self::InvoiceSheet => "invoice",
+        }
+    }
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            Self::AcademicArticle => "Akademik Makale",
+            Self::ResumeCv => "Özgeçmiş (CV)",
+            Self::Petition => "Resmi Dilekçe",
+            Self::BudgetSheet => "Bütçe Tablosu",
+            Self::InvoiceSheet => "Fatura / Teklif",
+        }
+    }
+}
+
+pub fn find_uninstaller_near(exe_path: &Path) -> Option<PathBuf> {
+    let dir = exe_path.parent()?;
+    let unins = dir.join("unins000.exe");
+    if unins.is_file() {
+        Some(unins)
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -254,10 +312,12 @@ pub fn detect_installed_app(
                     None
                 }
             });
+            let uninstaller_path = find_uninstaller_near(custom);
             return Some(InstalledInfo {
                 exe_path: custom.clone(),
                 version: matching_ver,
                 is_custom_path: true,
+                uninstaller_path,
             });
         }
     }
@@ -266,10 +326,12 @@ pub fn detect_installed_app(
     if let Some((reg_dir, reg_ver)) = reg_info.clone() {
         let exe = reg_dir.join(id.exe_name());
         if exe.is_file() {
+            let uninstaller_path = find_uninstaller_near(&exe);
             return Some(InstalledInfo {
                 exe_path: exe,
                 version: reg_ver,
                 is_custom_path: false,
+                uninstaller_path,
             });
         }
     }
@@ -306,10 +368,12 @@ pub fn detect_installed_app(
 
     for cand in candidates {
         if cand.is_file() {
+            let uninstaller_path = find_uninstaller_near(&cand);
             return Some(InstalledInfo {
                 exe_path: cand,
                 version: None,
                 is_custom_path: false,
+                uninstaller_path,
             });
         }
     }
@@ -331,6 +395,21 @@ pub fn launch_app(exe_path: &Path, file_arg: Option<&Path>) -> Result<(), String
     cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("Uygulama başlatılamadı: {}", e))
+}
+
+/// Uygulamayı hazır şablon argümanıyla (`--template=<slug>`) başlatır.
+pub fn launch_app_with_template(exe_path: &Path, slug: &str) -> Result<(), String> {
+    if !exe_path.is_file() {
+        return Err(format!("Uygulama bulunamadı: {}", exe_path.display()));
+    }
+    let mut cmd = Command::new(exe_path);
+    if let Some(dir) = exe_path.parent() {
+        cmd.current_dir(dir);
+    }
+    cmd.arg(format!("--template={}", slug));
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Şablon başlatılamadı: {}", e))
 }
 
 /// Dosyayı Windows Gezgini'nde seçili olarak gösterir (boşluk/virgül güvenli ayrı argümanlarla).

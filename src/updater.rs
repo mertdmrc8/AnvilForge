@@ -78,6 +78,9 @@ pub enum ForgeBgEvent {
         target: UpdateTarget,
         is_self_update: bool,
     },
+    UninstallFinished {
+        id: AppId,
+    },
     InstallError {
         target: UpdateTarget,
         error: String,
@@ -109,10 +112,22 @@ pub fn fetch_latest_release(target: UpdateTarget) -> Result<Option<RepoRelease>,
         return Ok(None);
     };
     let agent = build_https_agent()?;
-    let latest_url = format!("https://github.com/{}/{}/releases/latest", GITHUB_OWNER, repo);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let latest_url = format!(
+        "https://github.com/{}/{}/releases/latest?_={}",
+        GITHUB_OWNER, repo, ts
+    );
     let ua = format!("AnvilForge/{}", CURRENT_VERSION);
 
-    let resp = agent.head(&latest_url).set("User-Agent", &ua).call();
+    let resp = agent
+        .head(&latest_url)
+        .set("User-Agent", &ua)
+        .set("Cache-Control", "no-cache")
+        .set("Pragma", "no-cache")
+        .call();
     let final_url = match resp {
         Ok(r) => r.get_url().to_string(),
         Err(ureq::Error::Status(404, _)) => return Ok(None),
@@ -287,6 +302,34 @@ pub fn download_and_install_async(
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&out_path);
+                let _ = tx.send(ForgeBgEvent::InstallError { target, error: e });
+            }
+        }
+        ctx.request_repaint();
+    });
+}
+
+/// Kurulu bir Anvil uygulamasının Inno Setup kaldırıcısını (`unins000.exe`) Win32 UAC ile çalıştırır
+/// ve tamamlanınca yerel durumu yenilemesi için olayı iletir.
+pub fn uninstall_app_async(
+    id: AppId,
+    uninstaller_path: PathBuf,
+    tx: Sender<ForgeBgEvent>,
+    ctx: egui::Context,
+) {
+    std::thread::spawn(move || {
+        let target = UpdateTarget::App(id);
+        let _ = tx.send(ForgeBgEvent::InstallProgress {
+            target,
+            status: "Kaldırılıyor...".to_string(),
+        });
+        ctx.request_repaint();
+
+        match launch_setup_elevated_win32(&uninstaller_path, true) {
+            Ok(()) => {
+                let _ = tx.send(ForgeBgEvent::UninstallFinished { id });
+            }
+            Err(e) => {
                 let _ = tx.send(ForgeBgEvent::InstallError { target, error: e });
             }
         }
