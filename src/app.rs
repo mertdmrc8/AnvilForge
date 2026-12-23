@@ -410,7 +410,7 @@ impl AnvilForgeApp {
                 .unwrap_or("dosya");
             self.status_banner = Some((
                 format!(
-                    "Desteklenmeyen dosya türü: {} (Desteklenenler: .xlsx, .csv, .ods, .docx, .rtf, .md, .txt, .awdoc)",
+                    "Desteklenmeyen dosya türü: {} (Desteklenenler: .xlsx, .csv, .ods, .docx, .rtf, .md, .txt, .awdoc, .pdf)",
                     name
                 ),
                 true,
@@ -425,12 +425,13 @@ impl AnvilForgeApp {
         if let Some(path) = rfd::FileDialog::new()
             .set_title("Anvil ile Dosya Aç")
             .add_filter(
-                "Desteklenen Belgeler ve Tablolar",
+                "Desteklenen Belgeler, Tablolar ve PDF",
                 &[
                     "xlsx", "xlsm", "xlsb", "xls", "csv", "tsv", "ods", "docx", "awdoc", "rtf",
-                    "md", "markdown", "txt",
+                    "md", "markdown", "txt", "pdf",
                 ],
             )
+            .add_filter("PDF Belgesi (*.pdf)", &["pdf"])
             .add_filter(
                 "Elektronik Tablo (*.xlsx, *.csv, *.ods)",
                 &["xlsx", "xlsm", "xlsb", "xls", "csv", "tsv", "ods"],
@@ -1390,6 +1391,11 @@ impl AnvilForgeApp {
                         .clicked()
                     {
                         self.launch_app_by_id(ctx, AppId::AnvilWrite, None);
+                    }
+                    if fluent_primary_btn_colored(ui, pal.press_violet, "+ PDF Düzenle", 114.0)
+                        .clicked()
+                    {
+                        self.launch_app_by_id(ctx, AppId::AnvilPress, None);
                     }
                     if fluent_secondary_btn(ui, pal, "Dosya Aç...", 98.0).clicked() {
                         self.open_any_file_dialog(ctx);
@@ -2413,9 +2419,11 @@ impl AnvilForgeApp {
                 let inner_w = (avail_w - 34.0).max(200.0);
                 ui.set_width(inner_w);
                 ui.label(
-                    egui::RichText::new("Arayüz Teması (Anvil Forge · AnvilGrid · AnvilWrite)")
-                        .font(bold_font(13.5))
-                        .color(pal.text_primary),
+                    egui::RichText::new(
+                        "Arayüz Teması (Anvil Forge · AnvilGrid · AnvilWrite · AnvilPress)",
+                    )
+                    .font(bold_font(13.5))
+                    .color(pal.text_primary),
                 );
                 ui.add_space(8.0);
 
@@ -2514,7 +2522,7 @@ impl AnvilForgeApp {
                 ui.add_space(6.0);
                 let cb_sync = ui.checkbox(
                     &mut self.settings.sync_theme_to_apps,
-                    "Tema değişikliğini AnvilGrid ve AnvilWrite ayarlarına otomatik eşitle",
+                    "Tema değişikliğini AnvilGrid, AnvilWrite ve AnvilPress ayarlarına otomatik eşitle",
                 );
                 if cb_sync.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2716,6 +2724,11 @@ impl AnvilForgeApp {
                 CmdAction::Launch(AppId::AnvilWrite),
             ),
             (
+                "AnvilPress — PDF Düzenleyici Başlat".to_string(),
+                "Uygulama".to_string(),
+                CmdAction::Launch(AppId::AnvilPress),
+            ),
+            (
                 "Güncellemeleri Denetle (Tümü)".to_string(),
                 "F5".to_string(),
                 CmdAction::CheckUpdates,
@@ -2893,7 +2906,7 @@ impl AnvilForgeApp {
         let (box_bg, label) = match target {
             Some(AppId::AnvilGrid) => (pal.grid_green, "AnvilGrid ile açmak için bırakın"),
             Some(AppId::AnvilWrite) => (pal.write_blue, "AnvilWrite ile açmak için bırakın"),
-            Some(AppId::AnvilPress) => (pal.press_violet, "AnvilPress (Yakında)"),
+            Some(AppId::AnvilPress) => (pal.press_violet, "AnvilPress ile açmak için bırakın"),
             None => (pal.accent, "Dosyayı açmak için buraya bırakın"),
         };
 

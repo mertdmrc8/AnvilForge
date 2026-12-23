@@ -49,7 +49,7 @@ impl AppId {
                 "Akademik makale, .docx/.pdf/.rtf desteği, canlı stiller, grafikler, denklemler ve şifreleme."
             }
             Self::AnvilPress => {
-                "Hızlı yerel PDF görüntüleme, birleştirme, bölme, açıklama ekleme ve dijital imzalama."
+                "Saf Rust PDF görüntüleme, birleştirme, bölme, kırpma, çizimle imza, OCR, sıkıştırma ve dönüştürme."
             }
         }
     }
@@ -66,7 +66,7 @@ impl AppId {
         match self {
             Self::AnvilGrid => Some("AnvilGrid"),
             Self::AnvilWrite => Some("AnvilWrite"),
-            Self::AnvilPress => None,
+            Self::AnvilPress => Some("AnvilPress"),
         }
     }
 
@@ -74,12 +74,12 @@ impl AppId {
         match self {
             Self::AnvilGrid => Some("{A4C7E912-3B58-4D1F-8E24-9C61A5F0B3D2}_is1"),
             Self::AnvilWrite => Some("{E8F3B421-9D6A-47B2-B104-6F82D7C3E915}_is1"),
-            Self::AnvilPress => None,
+            Self::AnvilPress => Some("{B7D4F208-6E31-4A9C-8C12-9A45E1F8D304}_is1"),
         }
     }
 
     pub fn is_coming_soon(self) -> bool {
-        matches!(self, Self::AnvilPress)
+        false
     }
 
     pub fn supported_extensions(self) -> &'static [&'static str] {

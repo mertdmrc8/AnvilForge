@@ -36,12 +36,22 @@ pub fn collect_recent_files(settings: &ForgeSettings) -> Vec<RecentFileEntry> {
     let root = local_app_data_root();
     let grid_recent = root.join("AnvilGrid").join("recent_files.json");
     let write_settings = root.join("AnvilWrite").join("settings.json");
-    collect_recent_files_from_sources(&grid_recent, &write_settings, settings)
+    let press_settings = root.join("AnvilPress").join("settings.json");
+    collect_recent_files_from_all(&grid_recent, &write_settings, Some(&press_settings), settings)
 }
 
 pub fn collect_recent_files_from_sources(
     grid_recent_path: &Path,
     write_settings_path: &Path,
+    settings: &ForgeSettings,
+) -> Vec<RecentFileEntry> {
+    collect_recent_files_from_all(grid_recent_path, write_settings_path, None, settings)
+}
+
+pub fn collect_recent_files_from_all(
+    grid_recent_path: &Path,
+    write_settings_path: &Path,
+    press_settings_path: Option<&Path>,
     settings: &ForgeSettings,
 ) -> Vec<RecentFileEntry> {
     let mut raw_entries: Vec<(PathBuf, AppId)> = Vec::new();
@@ -73,6 +83,23 @@ pub fn collect_recent_files_from_sources(
                         let p = PathBuf::from(s);
                         let app = route_file_to_app(&p).unwrap_or(AppId::AnvilWrite);
                         raw_entries.push((p, app));
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. AnvilPress `settings.json` (`recent_files: Vec<String>`)
+    if let Some(press_path) = press_settings_path {
+        if let Ok(raw) = fs::read_to_string(press_path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(arr) = val.get("recent_files").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            let p = PathBuf::from(s);
+                            let app = route_file_to_app(&p).unwrap_or(AppId::AnvilPress);
+                            raw_entries.push((p, app));
+                        }
                     }
                 }
             }
@@ -183,7 +210,9 @@ pub fn remove_recent_from_app_files(targets: &[PathBuf]) {
     let root = local_app_data_root();
     let grid_recent = root.join("AnvilGrid").join("recent_files.json");
     let write_settings = root.join("AnvilWrite").join("settings.json");
+    let press_settings = root.join("AnvilPress").join("settings.json");
     remove_recent_from_sources(&grid_recent, &write_settings, targets);
+    remove_recent_from_sources(&grid_recent, &press_settings, targets);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +220,7 @@ pub enum RecentFilter {
     All,
     Grid,
     Write,
+    Press,
     Pinned,
 }
 
@@ -199,6 +229,7 @@ impl RecentFilter {
         RecentFilter::All,
         RecentFilter::Grid,
         RecentFilter::Write,
+        RecentFilter::Press,
         RecentFilter::Pinned,
     ];
 
@@ -207,6 +238,7 @@ impl RecentFilter {
             Self::All => "Tümü",
             Self::Grid => "AnvilGrid",
             Self::Write => "AnvilWrite",
+            Self::Press => "AnvilPress",
             Self::Pinned => "Sabitlenenler",
         }
     }
@@ -216,6 +248,7 @@ impl RecentFilter {
             Self::All => true,
             Self::Grid => entry.app == AppId::AnvilGrid,
             Self::Write => entry.app == AppId::AnvilWrite,
+            Self::Press => entry.app == AppId::AnvilPress,
             Self::Pinned => entry.pinned,
         }
     }

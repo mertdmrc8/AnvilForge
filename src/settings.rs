@@ -210,11 +210,11 @@ pub fn patch_theme_in_json_file(settings_path: &Path, theme: ThemeMode) -> Resul
     write_file_atomic(settings_path, &serialized)
 }
 
-/// Seçili temayı kurulu veya veri klasörü mevcut olan `AnvilGrid` ve `AnvilWrite` uygulamalarına eşitler.
+/// Seçili temayı kurulu veya veri klasörü mevcut olan `AnvilGrid`, `AnvilWrite` ve `AnvilPress` uygulamalarına eşitler.
 pub fn sync_theme_to_installed_apps(theme: ThemeMode, installed_ids: &[AppId]) -> usize {
     let root = local_app_data_root();
     let mut synced = 0usize;
-    for id in [AppId::AnvilGrid, AppId::AnvilWrite] {
+    for id in [AppId::AnvilGrid, AppId::AnvilWrite, AppId::AnvilPress] {
         let dir = root.join(id.name());
         let is_installed = installed_ids.contains(&id);
         if !is_installed && !dir.exists() {

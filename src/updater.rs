@@ -176,12 +176,13 @@ pub fn fetch_latest_release(target: UpdateTarget) -> Result<Option<RepoRelease>,
     }))
 }
 
-/// Forge + AnvilGrid + AnvilWrite sürümlerini arka planda paralel olarak denetler.
+/// Forge + AnvilGrid + AnvilWrite + AnvilPress sürümlerini arka planda paralel olarak denetler.
 pub fn check_all_releases_async(generation: u64, tx: Sender<ForgeBgEvent>, ctx: egui::Context) -> usize {
     let targets = [
         UpdateTarget::Forge,
         UpdateTarget::App(AppId::AnvilGrid),
         UpdateTarget::App(AppId::AnvilWrite),
+        UpdateTarget::App(AppId::AnvilPress),
     ];
     for target in targets {
         let tx_c = tx.clone();
