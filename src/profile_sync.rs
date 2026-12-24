@@ -400,17 +400,12 @@ pub fn export_profile_zip_from(
         return Err(e);
     }
 
-    if let Err(e1) = fs::rename(&tmp_path, zip_path) {
-        let _ = fs::remove_file(zip_path);
-        if let Err(e2) = fs::rename(&tmp_path, zip_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "Profil arşivi hedefe taşınamadı ({}): {} / {}",
-                zip_path.display(),
-                e1,
-                e2
-            ));
-        }
+    if let Err(e) = replace_file_atomic(&tmp_path, zip_path) {
+        return Err(format!(
+            "Profil arşivi hedefe taşınamadı ({}): {}",
+            zip_path.display(),
+            e
+        ));
     }
 
     Ok(ProfileSyncReport {
@@ -421,8 +416,160 @@ pub fn export_profile_zip_from(
     })
 }
 
-/// Bir ZIP girdisi adını yol geçişi (`..`, mutlak yol, sürücü öneki, bilinmeyen uygulama kökü)
-/// saldırılarına karşı sıkı biçimde doğrular.
+fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let base = segment.split('.').next().unwrap_or(segment);
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn validate_path_segment_win32(seg: &str, raw_name: &str) -> Result<(), String> {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return Err(format!(
+            "Güvenlik ihlali: yol geçişi ('..') içeren arşiv girdisi reddedildi ('{}').",
+            raw_name
+        ));
+    }
+    if seg.ends_with('.') || seg.ends_with(' ') {
+        return Err(format!(
+            "Güvenlik ihlali: nokta veya boşluk ile biten yol bileşeni reddedildi ('{}').",
+            raw_name
+        ));
+    }
+    if seg.chars().any(|c| {
+        (c as u32) < 0x20 || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')
+    }) {
+        return Err(format!(
+            "Güvenlik ihlali: geçersiz Win32 karakteri içeren arşiv girdisi reddedildi ('{}').",
+            raw_name
+        ));
+    }
+    if is_windows_reserved_device_name(seg) {
+        return Err(format!(
+            "Güvenlik ihlali: Windows ayrılmış aygıt adı içeren arşiv girdisi reddedildi ('{}').",
+            raw_name
+        ));
+    }
+    Ok(())
+}
+
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn verify_no_symlink_or_junction_under_root(
+    app_root: &Path,
+    rel_path: &Path,
+) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(app_root) {
+        if is_symlink_or_reparse_point(&meta) {
+            return Err(format!(
+                "Güvenlik ihlali: hedef uygulama kökü sembolik bağlantı/kavşak içeriyor ('{}').",
+                app_root.display()
+            ));
+        }
+    }
+    let mut cur = app_root.to_path_buf();
+    for comp in rel_path.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if is_symlink_or_reparse_point(&meta) {
+                return Err(format!(
+                    "Güvenlik ihlali: hedef yolda sembolik bağlantı veya NTFS kavşağı tespit edildi ('{}').",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn replace_file_atomic(tmp: &Path, target: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+
+        let src: Vec<u16> = tmp
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src.as_ptr(),
+                dst.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            let err = std::io::Error::last_os_error();
+            let _ = fs::remove_file(tmp);
+            Err(err.to_string())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp, target).map_err(|e| {
+            let _ = fs::remove_file(tmp);
+            e.to_string()
+        })
+    }
+}
+
+/// Bir ZIP girdisi adını yol geçişi (`..`, mutlak yol, sürücü öneki, bilinmeyen uygulama kökü,
+/// Windows ayrılmış aygıt adları ve geçersiz Win32 karakterleri) saldırılarına karşı sıkı biçimde doğrular.
 /// - `manifest.json` için `Ok(None)` döner.
 /// - Geçerli `<AppId>/<relative_path>` için `Ok(Some((app_id, rel_path)))` döner.
 pub fn validate_archive_entry_path(raw_name: &str) -> Result<Option<(String, PathBuf)>, String> {
@@ -450,12 +597,7 @@ pub fn validate_archive_entry_path(raw_name: &str) -> Result<Option<(String, Pat
 
     let segments: Vec<&str> = trimmed.split('/').collect();
     for seg in &segments {
-        if seg.is_empty() || *seg == "." || *seg == ".." {
-            return Err(format!(
-                "Güvenlik ihlali: yol geçişi ('..') içeren arşiv girdisi reddedildi ('{}').",
-                raw_name
-            ));
-        }
+        validate_path_segment_win32(seg, raw_name)?;
     }
 
     // `std::path::Path` bileşen doğrulamasıyla ikinci savunma katmanı
@@ -503,8 +645,9 @@ pub fn import_profile_zip(zip_path: &Path) -> Result<ProfileSyncReport, String> 
     import_profile_zip_into(zip_path, &ProfileRoots::system())
 }
 
-/// Bir `.anvilprofile.zip` arşivini tüm girdileri çift aşamalı yol geçişi ve boyut doğrulamasından
-/// geçirdikten sonra belirtilen `roots` kök klasörlerine güvenli biçimde geri yükler.
+/// Bir `.anvilprofile.zip` arşivini tüm girdileri çift aşamalı yol geçişi, uzantı beyaz listesi,
+/// sembolik bağlantı ve bellek-içi boyut doğrulamasından geçirdikten sonra belirtilen `roots`
+/// kök klasörlerine güvenli ve atomik biçimde geri yükler.
 pub fn import_profile_zip_into(
     zip_path: &Path,
     roots: &ProfileRoots,
@@ -517,8 +660,15 @@ pub fn import_profile_zip_into(
     if archive.len() == 0 {
         return Err("Profil arşivi boş.".to_string());
     }
+    if archive.len() > MAX_PROFILE_FILES * 4 {
+        return Err(format!(
+            "Güvenlik sınırı aşıldı: arşivde izin verilenden fazla girdi var ({}).",
+            archive.len()
+        ));
+    }
 
-    // 1. Aşama: Tek bir dosya bile yazmadan TÜM girdileri yol geçişi ve boyut sınırına göre doğrula!
+    // 1. Aşama: Tek bir dosya bile yazmadan TÜM girdileri yol geçişi, sembolik bağlantı,
+    // uzantı beyaz listesi ve boyut sınırına göre doğrula!
     struct StagedEntry {
         index: usize,
         app_id: String,
@@ -536,17 +686,35 @@ pub fn import_profile_zip_into(
             .map_err(|e| format!("Arşiv girdisi okunamadı (#{}): {}", i, e))?;
         let raw_name = entry.name().to_string();
 
-        // Klasör girdilerini de yol geçişine karşı doğrula
+        if entry.is_symlink() {
+            return Err(format!(
+                "Güvenlik ihlali: sembolik bağlantı içeren arşiv girdisi reddedildi ('{}').",
+                raw_name
+            ));
+        }
+
+        // Klasör girdilerini de yol geçişi ve Win32 ad kurallarına karşı doğrula
         if entry.is_dir() {
-            let trimmed = raw_name.trim_end_matches(['/', '\\']);
+            if raw_name.contains('\0')
+                || raw_name.contains(':')
+                || raw_name.starts_with('/')
+                || raw_name.starts_with('\\')
+            {
+                return Err(format!(
+                    "Güvenlik ihlali: güvensiz klasör girdisi reddedildi ('{}').",
+                    raw_name
+                ));
+            }
+            let normalized = raw_name.replace('\\', "/");
+            let trimmed = normalized.trim_end_matches('/');
             if !trimmed.is_empty() {
-                if trimmed.contains("..")
-                    || trimmed.contains(':')
-                    || trimmed.starts_with('/')
-                    || trimmed.starts_with('\\')
-                {
+                let segs: Vec<&str> = trimmed.split('/').collect();
+                for seg in &segs {
+                    validate_path_segment_win32(seg, &raw_name)?;
+                }
+                if !is_allowed_app_id(segs[0]) {
                     return Err(format!(
-                        "Güvenlik ihlali: güvensiz klasör girdisi reddedildi ('{}').",
+                        "Güvenlik ihlali: tanınmayan klasör kökü reddedildi ('{}').",
                         raw_name
                     ));
                 }
@@ -580,6 +748,12 @@ pub fn import_profile_zip_into(
                 manifest_index = Some(i);
             }
             Some((app_id, rel_path)) => {
+                if !should_include_profile_file(&rel_path, sz) {
+                    return Err(format!(
+                        "Güvenlik ihlali: izin verilmeyen dosya türü veya adı reddedildi ('{}').",
+                        raw_name
+                    ));
+                }
                 if staged.len() >= MAX_PROFILE_FILES {
                     return Err("Profil arşivi maksimum dosya sayısını aşıyor.".to_string());
                 }
@@ -605,9 +779,12 @@ pub fn import_profile_zip_into(
             .by_index(m_idx)
             .map_err(|e| format!("manifest.json okunamadı: {}", e))?;
         let mut buf = String::new();
-        mf.take(MAX_PROFILE_FILE_BYTES)
+        mf.take(MAX_PROFILE_FILE_BYTES + 1)
             .read_to_string(&mut buf)
             .map_err(|e| format!("manifest.json metin okuma hatası: {}", e))?;
+        if (buf.len() as u64) > MAX_PROFILE_FILE_BYTES {
+            return Err("manifest.json boyut sınırını (4 MB) aşıyor.".to_string());
+        }
         let parsed: ProfileManifest = serde_json::from_str(&buf)
             .map_err(|e| format!("manifest.json ayrıştırılamadı: {}", e))?;
         if parsed.format_version != PROFILE_FORMAT_VERSION {
@@ -621,9 +798,17 @@ pub fn import_profile_zip_into(
         }
     }
 
-    // 2. Aşama: Doğrulanmış dosyaları gerçek akış boyutu sınırıyla hedefe yaz
+    // 2. Aşama (Bellek-içi Tam Doğrulama): Tek bir dosya bile diske yazmadan ÖNCE
+    // TÜM girdileri bellekte aç, gerçek sıkıştırma sonrası boyut sınırlarını ve
+    // hedef klasörlerdeki sembolik bağlantı / NTFS kavşaklarını doğrula!
+    struct VerifiedWrite {
+        app_id: String,
+        target_path: PathBuf,
+        data: Vec<u8>,
+    }
+
     let mut actual_total_bytes: u64 = 0;
-    let mut apps_set: BTreeSet<String> = BTreeSet::new();
+    let mut verified_writes: Vec<VerifiedWrite> = Vec::with_capacity(staged.len());
 
     for item in &staged {
         let entry = archive
@@ -651,32 +836,50 @@ pub fn import_profile_zip_into(
                 .unwrap_or(&roots.local_app_data),
             _ => &roots.local_app_data,
         };
-        let target_path = target_base.join(&item.app_id).join(&item.rel_path);
-        if let Some(parent) = target_path.parent() {
+        let app_root = target_base.join(&item.app_id);
+        verify_no_symlink_or_junction_under_root(&app_root, &item.rel_path)?;
+        let target_path = app_root.join(&item.rel_path);
+
+        verified_writes.push(VerifiedWrite {
+            app_id: item.app_id.clone(),
+            target_path,
+            data,
+        });
+    }
+
+    // 3. Aşama: Tüm girdiler doğrulandıktan sonra hedeflere atomik olarak yaz
+    let mut apps_set: BTreeSet<String> = BTreeSet::new();
+    for (write_idx, vw) in verified_writes.iter().enumerate() {
+        if let Some(parent) = vw.target_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Klasör oluşturulamadı ({}): {}", parent.display(), e))?;
         }
-        let tmp = target_path.with_extension(format!("restore.tmp.{}", std::process::id()));
-        fs::write(&tmp, &data)
+        let fname = vw
+            .target_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("profile");
+        let tmp = vw.target_path.with_file_name(format!(
+            "{}.restore.tmp.{}.{}",
+            fname,
+            std::process::id(),
+            write_idx
+        ));
+        fs::write(&tmp, &vw.data)
             .map_err(|e| format!("Geçici geri yükleme dosyası yazılamadı: {}", e))?;
-        if let Err(e1) = fs::rename(&tmp, &target_path) {
-            let _ = fs::remove_file(&target_path);
-            if let Err(e2) = fs::rename(&tmp, &target_path) {
-                let _ = fs::remove_file(&tmp);
-                return Err(format!(
-                    "Ayar dosyası geri yüklenemedi ({}): {} / {}",
-                    target_path.display(),
-                    e1,
-                    e2
-                ));
-            }
+        if let Err(e) = replace_file_atomic(&tmp, &vw.target_path) {
+            return Err(format!(
+                "Ayar dosyası geri yüklenemedi ({}): {}",
+                vw.target_path.display(),
+                e
+            ));
         }
-        apps_set.insert(item.app_id.clone());
+        apps_set.insert(vw.app_id.clone());
     }
 
     Ok(ProfileSyncReport {
         apps_included: apps_set.into_iter().collect(),
-        files_count: staged.len(),
+        files_count: verified_writes.len(),
         total_bytes: actual_total_bytes,
         archive_path: zip_path.to_path_buf(),
     })

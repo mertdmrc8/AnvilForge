@@ -599,6 +599,14 @@ impl AnvilForgeApp {
     }
 
     pub fn clean_temp_cache_now(&mut self) {
+        if self.is_any_install_busy() {
+            let msg =
+                "Kurulum veya güncelleme sürerken geçici önbellek temizlenemez; bitmesini bekleyin."
+                    .to_string();
+            self.cache_clean_status = Some((msg.clone(), true));
+            self.status_banner = Some((msg, true));
+            return;
+        }
         let targets = default_cleanable_targets();
         let report = clean_cache_in(&targets);
         self.system_health = collect_system_health(&self.apps);
@@ -692,9 +700,16 @@ impl AnvilForgeApp {
             .add_filter("Anvil Profil Arşivi (*.anvilprofile.zip, *.zip)", &["zip"])
             .pick_file()
         {
+            let preserved_custom_paths = self.settings.custom_app_paths.clone();
             match import_profile_zip(&path) {
                 Ok(rep) => {
-                    self.settings = ForgeSettings::load();
+                    let mut restored = ForgeSettings::load();
+                    // Arşivden gelen güvenilmeyen çalıştırılabilir dosya yollarını kabul etme;
+                    // yerel makinenin mevcut özel uygulama yollarını ve Windows başlangıç durumunu koru.
+                    restored.custom_app_paths = preserved_custom_paths;
+                    restored.start_with_windows = is_start_with_windows_enabled();
+                    restored.save();
+                    self.settings = restored;
                     apply_forge_theme(ctx, self.settings.theme);
                     self.applied_theme = Some(self.settings.theme);
                     self.sync_tray_handle(ctx);
@@ -1246,6 +1261,7 @@ impl AnvilForgeApp {
                         format!("{} kaldırma işlemi tamamlandı.", id.name()),
                         false,
                     ));
+                    launch_next_queued = true;
                 }
                 ForgeBgEvent::InstallError { target, error } => {
                     match target {
@@ -1288,7 +1304,14 @@ impl AnvilForgeApp {
                         entry.busy_status = None;
                     }
                     self.refresh_local_state();
-                    let msg = if error_count == 0 {
+                    let item_error_count = self
+                        .batch_update
+                        .items
+                        .iter()
+                        .filter(|i| matches!(i.state, BatchItemState::Error(_)))
+                        .count();
+                    let total_errors = item_error_count.max(error_count);
+                    let msg = if total_errors == 0 {
                         format!(
                             "Toplu güncelleme tamamlandı: {} uygulama başarıyla güncellendi.",
                             updated_count
@@ -1296,15 +1319,17 @@ impl AnvilForgeApp {
                     } else {
                         format!(
                             "Toplu güncelleme tamamlandı: {} güncellendi, {} hata oluştu.",
-                            updated_count, error_count
+                            updated_count, total_errors
                         )
                     };
-                    self.status_banner = Some((msg, error_count > 0));
+                    self.status_banner = Some((msg, total_errors > 0));
                     if has_self_update {
                         self.update_queue.clear();
                         self.allow_quit_from_tray = true;
                         self.hidden_in_tray = false;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else {
+                        launch_next_queued = true;
                     }
                 }
             }
@@ -1425,7 +1450,7 @@ impl AnvilForgeApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let ctrl = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        let ctrl = ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && !i.modifiers.alt);
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.feedback_draft.open {
                 self.feedback_draft.open = false;
@@ -1433,13 +1458,17 @@ impl AnvilForgeApp {
                 self.command_palette_open = false;
             } else if self.preview_drawer_open {
                 self.preview_drawer_open = false;
+            } else if self.active_workspace_folder.is_some() && !self.workspace_search.is_empty() {
+                self.workspace_search.clear();
             } else if !self.recent_search.is_empty() {
                 self.recent_search.clear();
+            } else if !self.workspace_search.is_empty() {
+                self.workspace_search.clear();
             } else if self.status_banner.is_some() {
                 self.status_banner = None;
             }
         }
-        if ctrl && ctx.input(|i| i.key_pressed(Key::K)) {
+        if ctrl && !self.feedback_draft.open && ctx.input(|i| i.key_pressed(Key::K)) {
             self.command_palette_open = !self.command_palette_open;
             self.command_query.clear();
             self.command_selected = 0;
@@ -1447,7 +1476,11 @@ impl AnvilForgeApp {
                 self.refresh_pinned_folders_index();
             }
         }
-        if ctrl && ctx.input(|i| i.key_pressed(Key::Comma)) {
+        if ctrl
+            && !self.feedback_draft.open
+            && !self.command_palette_open
+            && ctx.input(|i| i.key_pressed(Key::Comma))
+        {
             self.active_workspace_folder = None;
             self.active_tab = NavTab::Settings;
         }
@@ -1467,7 +1500,10 @@ impl AnvilForgeApp {
                 self.launch_app_by_id(ctx, AppId::AnvilPress, None);
             }
         }
-        if ctx.input(|i| i.key_pressed(Key::F5)) {
+        if !self.feedback_draft.open
+            && !self.command_palette_open
+            && ctx.input(|i| i.key_pressed(Key::F5))
+        {
             self.refresh_local_state();
             if !cfg!(test) {
                 self.trigger_update_check(ctx);
@@ -4235,9 +4271,9 @@ impl AnvilForgeApp {
                     }
                 });
                 ui.add_space(6.0);
-                let btn_cols: usize = if inner_w >= 540.0 {
+                let btn_cols: usize = if inner_w >= 600.0 {
                     3
-                } else if inner_w >= 360.0 {
+                } else if inner_w >= 400.0 {
                     2
                 } else {
                     1
@@ -4478,43 +4514,114 @@ impl AnvilForgeApp {
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
-                ui.set_width((avail_w - 30.0).max(200.0));
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
-                    let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-                    ui.painter().circle_filled(ic_r.center(), 13.0, pal.accent);
-                    paint_icon(
-                        ui.painter(),
-                        Rect::from_center_size(ic_r.center(), Vec2::splat(13.0)),
-                        Icon::Download,
-                        Color32::WHITE,
-                    );
+                let inner_w = (avail_w - 30.0).max(200.0);
+                ui.set_width(inner_w);
+                let btn_lbl = if busy {
+                    "Güncelleniyor...".to_string()
+                } else {
+                    format!("Tümünü Güncelle ({})", upd_cnt)
+                };
+                if inner_w < 560.0 {
+                    let narrow_text_w = (inner_w - 26.0 - 10.0).max(140.0);
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(
-                            egui::RichText::new(format!("{} Uygulama Güncellemesi Hazır", upd_cnt))
-                                .font(bold_font(12.5))
-                                .color(pal.text_primary),
-                        );
-                        ui.label(
-                            egui::RichText::new(summary)
-                                .font(regular_font(10.8))
-                                .color(pal.text_muted),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let (ic_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                            ui.painter().circle_filled(ic_r.center(), 13.0, pal.accent);
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(ic_r.center(), Vec2::splat(13.0)),
+                                Icon::Download,
+                                Color32::WHITE,
+                            );
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(narrow_text_w, 0.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.set_min_width(narrow_text_w);
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "{} Uygulama Güncellemesi Hazır",
+                                                upd_cnt
+                                            ))
+                                            .font(bold_font(12.5))
+                                            .color(pal.text_primary),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&summary)
+                                                .font(regular_font(10.8))
+                                                .color(pal.text_muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                },
+                            );
+                        });
                         ui.add_enabled_ui(!busy, |ui| {
-                            let lbl = if busy {
-                                "Güncelleniyor...".to_string()
-                            } else {
-                                format!("Tümünü Güncelle ({})", upd_cnt)
-                            };
-                            if fluent_primary_btn_colored(ui, pal.accent, &lbl, 152.0).clicked() {
+                            if fluent_primary_btn_colored(
+                                ui,
+                                pal.accent,
+                                &btn_lbl,
+                                156.0_f32.min(inner_w),
+                            )
+                            .clicked()
+                            {
                                 trigger_update_all = true;
                             }
                         });
                     });
-                });
+                } else {
+                    let btn_w = 156.0_f32;
+                    let text_w = (inner_w - 26.0 - 10.0 - btn_w - 10.0).max(160.0);
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                        ui.painter().circle_filled(ic_r.center(), 13.0, pal.accent);
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(ic_r.center(), Vec2::splat(13.0)),
+                            Icon::Download,
+                            Color32::WHITE,
+                        );
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(text_w, 0.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_min_width(text_w);
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} Uygulama Güncellemesi Hazır",
+                                        upd_cnt
+                                    ))
+                                    .font(bold_font(12.5))
+                                    .color(pal.text_primary),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&summary)
+                                            .font(regular_font(10.8))
+                                            .color(pal.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                            },
+                        );
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if fluent_primary_btn_colored(ui, pal.accent, &btn_lbl, btn_w).clicked()
+                            {
+                                trigger_update_all = true;
+                            }
+                        });
+                    });
+                }
             });
         self.last_update_banner_rect = Some(resp.response.rect);
         if trigger_update_all {
@@ -5985,18 +6092,27 @@ impl AnvilForgeApp {
                     }
                 });
                 ui.add_space(8.0);
+                let install_busy = self.is_any_install_busy();
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                    if fluent_primary_btn_colored(
-                        ui,
-                        pal.accent,
-                        "Geçici Önbelleği Temizle",
-                        182.0_f32.min(inner_w),
-                    )
-                    .clicked()
-                    {
-                        do_clean_cache = true;
-                    }
+                    ui.add_enabled_ui(!install_busy, |ui| {
+                        let btn = fluent_primary_btn_colored(
+                            ui,
+                            pal.accent,
+                            "Geçici Önbelleği Temizle",
+                            182.0_f32.min(inner_w),
+                        );
+                        let btn = if install_busy {
+                            btn.on_disabled_hover_text(
+                                "Kurulum veya güncelleme sürerken geçici önbellek temizlenemez.",
+                            )
+                        } else {
+                            btn
+                        };
+                        if btn.clicked() {
+                            do_clean_cache = true;
+                        }
+                    });
                     if fluent_secondary_btn(ui, pal, "Yeniden Tara", 104.0).clicked() {
                         do_rescan = true;
                     }

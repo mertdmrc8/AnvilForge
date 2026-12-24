@@ -114,27 +114,17 @@ where
 
 /// AnvilForge'un varsayılan temizlenebilir önbellek ve geçici dosya hedeflerini döndürür:
 /// - `%LOCALAPPDATA%\AnvilForge\cache`
-/// - `%LOCALAPPDATA%\AnvilForge\tmp`
-/// - `%LOCALAPPDATA%\AnvilForge\downloads`
-/// - `%TEMP%\AnvilForge*` (yalnızca `AnvilForge` öneki taşıyan geçici dosya/klasörler!)
+/// - `%TEMP%\AnvilForge_Downloads`
+/// `%LOCALAPPDATA%\AnvilForge` kök klasörünün kendisi kesinlikle hariç tutulur (`settings.json` asla silinmez).
 pub fn default_cleanable_targets() -> Vec<PathBuf> {
     let mut targets = Vec::new();
-    let local_root = local_app_data_root().join("AnvilForge");
-    for sub in ["cache", "tmp", "downloads"] {
-        let p = local_root.join(sub);
-        if p.exists() {
-            targets.push(p);
-        }
-    }
+    let app_data_root = local_app_data_root().join("AnvilForge");
+    let cache_dir = app_data_root.join("cache");
+    let downloads_dir = std::env::temp_dir().join("AnvilForge_Downloads");
 
-    let tmp_dir = std::env::temp_dir();
-    if let Ok(rd) = fs::read_dir(&tmp_dir) {
-        for entry in rd.flatten() {
-            let name = entry.file_name();
-            let lower = name.to_string_lossy().to_ascii_lowercase();
-            if lower.starts_with("anvilforge") {
-                targets.push(entry.path());
-            }
+    for candidate in [cache_dir, downloads_dir] {
+        if candidate != app_data_root && candidate.exists() && !targets.contains(&candidate) {
+            targets.push(candidate);
         }
     }
     targets
@@ -217,9 +207,15 @@ fn clean_path_recursive(
                 clean_path_recursive(&entry.path(), depth + 1, false, report);
             }
         }
-        // Alt klasörleri ve `%TEMP%\AnvilForge*` geçici klasörlerini boşaldıysa kaldır;
+        // Alt klasörleri ve geçici klasörleri (`AnvilForge_Downloads` vb.) boşaldıysa kaldır;
         // kalıcı `cache` kök klasörünü boş olarak koru.
-        if !is_root {
+        let keep_persistent_cache_root = is_root
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case("cache"))
+                .unwrap_or(false);
+        if !keep_persistent_cache_root {
             let _ = fs::remove_dir(path);
         }
     }

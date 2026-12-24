@@ -266,28 +266,38 @@ pub fn format_bridge_timestamp(raw: &str) -> String {
         && (bytes[10] == b'T' || bytes[10] == b't' || bytes[10] == b' ')
         && bytes[13] == b':'
     {
-        if let (Ok(year), Ok(month), Ok(day), Ok(hour), Ok(min)) = (
-            s[0..4].parse::<u32>(),
-            s[5..7].parse::<u32>(),
-            s[8..10].parse::<u32>(),
-            s[11..13].parse::<u32>(),
-            s[14..16].parse::<u32>(),
+        if let (Some(ys), Some(ms), Some(ds), Some(hs), Some(mins)) = (
+            s.get(0..4),
+            s.get(5..7),
+            s.get(8..10),
+            s.get(11..13),
+            s.get(14..16),
         ) {
-            if (1..=12).contains(&month) && (1..=31).contains(&day) && hour <= 23 && min <= 59 {
-                if bytes.len() >= 19 && bytes[16] == b':' {
-                    if let Ok(sec) = s[17..19].parse::<u32>() {
-                        if sec <= 60 {
-                            return format!(
-                                "{:02}.{:02}.{:04} {:02}:{:02}:{:02}",
-                                day, month, year, hour, min, sec
-                            );
+            if let (Ok(year), Ok(month), Ok(day), Ok(hour), Ok(min)) = (
+                ys.parse::<u32>(),
+                ms.parse::<u32>(),
+                ds.parse::<u32>(),
+                hs.parse::<u32>(),
+                mins.parse::<u32>(),
+            ) {
+                if (1..=12).contains(&month) && (1..=31).contains(&day) && hour <= 23 && min <= 59 {
+                    if bytes.len() >= 19 && bytes[16] == b':' {
+                        if let Some(secs_str) = s.get(17..19) {
+                            if let Ok(sec) = secs_str.parse::<u32>() {
+                                if sec <= 60 {
+                                    return format!(
+                                        "{:02}.{:02}.{:04} {:02}:{:02}:{:02}",
+                                        day, month, year, hour, min, sec
+                                    );
+                                }
+                            }
                         }
                     }
+                    return format!(
+                        "{:02}.{:02}.{:04} {:02}:{:02}",
+                        day, month, year, hour, min
+                    );
                 }
-                return format!(
-                    "{:02}.{:02}.{:04} {:02}:{:02}",
-                    day, month, year, hour, min
-                );
             }
         }
     }

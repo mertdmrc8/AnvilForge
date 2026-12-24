@@ -6,7 +6,7 @@
 //!   uygulama kurulumlarında Inno Setup tamamlanana dek bekler (`WaitForSingleObject`) ve ardından
 //!   durumu otomatik yeniler.
 
-use std::io::Read;
+use std::io::{BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -303,7 +303,8 @@ pub fn check_all_releases_async(generation: u64, tx: Sender<ForgeBgEvent>, ctx: 
     targets.len()
 }
 
-/// Kurulum paketini akışlı olarak indirir, canlı ilerleme yüzdesini bildirir ve benzersiz geçici dosyaya yazar.
+/// Kurulum paketini 64 KB sabit tamponla doğrudan diske akışlı olarak indirir (sıfır RAM sıçraması),
+/// canlı ilerleme yüzdesini bildirir ve hata/boyut ihlalinde yarım kalan dosyayı temizler.
 fn download_installer_to_temp<F>(
     target: UpdateTarget,
     download_url: &str,
@@ -324,45 +325,9 @@ where
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&n| n > 0 && n <= MAX_INSTALLER_BYTES);
 
-    let mut reader = resp.into_reader().take(MAX_INSTALLER_BYTES + 1);
-    let initial_cap = content_len
-        .map(|n| (n as usize).min(16 * 1024 * 1024))
-        .unwrap_or(6 * 1024 * 1024);
-    let mut bytes = Vec::with_capacity(initial_cap);
-    let mut buf = [0u8; 64 * 1024];
-    let mut last_pct: u8 = 0;
-    on_progress(0);
-
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("Akış okuma hatası: {}", e))?;
-        if n == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&buf[..n]);
-        if (bytes.len() as u64) > MAX_INSTALLER_BYTES {
-            return Err("İndirilen kurulum dosyası boyut sınırını aştı.".to_string());
-        }
-        let pct: u8 = if let Some(total) = content_len {
-            (((bytes.len() as u64).saturating_mul(100)) / total).min(99) as u8
-        } else {
-            // Content-Length yoksa tahmini yumuşak ilerleme (en fazla %95)
-            ((bytes.len() as u64 / (128 * 1024)).min(95)) as u8
-        };
-        if pct >= last_pct.saturating_add(2) {
-            last_pct = pct;
-            on_progress(pct);
-        }
-    }
-
-    if bytes.len() < 100_000 || (bytes.len() as u64) > MAX_INSTALLER_BYTES {
-        return Err("İndirilen kurulum dosyası boyut doğrulamasından geçemedi.".to_string());
-    }
-    on_progress(100);
-
     let dir = std::env::temp_dir().join("AnvilForge_Downloads");
-    let _ = std::fs::create_dir_all(&dir);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Geçici indirme klasörü oluşturulamadı: {}", e))?;
     let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
     let fname = format!(
         "{}_setup_{}_{}.exe",
@@ -371,8 +336,63 @@ where
         seq
     );
     let out_path: PathBuf = dir.join(fname);
-    std::fs::write(&out_path, &bytes)
-        .map_err(|e| format!("Geçici dosya yazılamadı: {}", e))?;
+
+    let stream_res = (|| -> Result<u64, String> {
+        let out_file = std::fs::File::create(&out_path)
+            .map_err(|e| format!("Geçici dosya oluşturulamadı: {}", e))?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, out_file);
+        let mut reader = resp.into_reader().take(MAX_INSTALLER_BYTES + 1);
+        let mut buf = [0u8; 64 * 1024];
+        let mut total_written: u64 = 0;
+        let mut last_pct: u8 = 0;
+        on_progress(0);
+
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("Akış okuma hatası: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            total_written = total_written.saturating_add(n as u64);
+            if total_written > MAX_INSTALLER_BYTES {
+                return Err("İndirilen kurulum dosyası boyut sınırını aştı.".to_string());
+            }
+            writer
+                .write_all(&buf[..n])
+                .map_err(|e| format!("Geçici dosyaya yazma hatası: {}", e))?;
+
+            let pct: u8 = if let Some(total) = content_len {
+                ((total_written.saturating_mul(100)) / total).min(99) as u8
+            } else {
+                // Content-Length yoksa tahmini yumuşak ilerleme (en fazla %95)
+                ((total_written / (128 * 1024)).min(95)) as u8
+            };
+            if pct >= last_pct.saturating_add(2) {
+                last_pct = pct;
+                on_progress(pct);
+            }
+        }
+
+        writer
+            .flush()
+            .map_err(|e| format!("Geçici dosya diske yazılamadı: {}", e))?;
+        Ok(total_written)
+    })();
+
+    let total_written = match stream_res {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(&out_path);
+            return Err(e);
+        }
+    };
+
+    if total_written < 100_000 || total_written > MAX_INSTALLER_BYTES {
+        let _ = std::fs::remove_file(&out_path);
+        return Err("İndirilen kurulum dosyası boyut doğrulamasından geçemedi.".to_string());
+    }
+    on_progress(100);
     Ok(out_path)
 }
 
@@ -622,6 +642,7 @@ fn launch_setup_elevated_win32_with_args(
         #[link(name = "kernel32")]
         extern "system" {
             fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+            fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
             fn CloseHandle(h_object: isize) -> i32;
         }
 
@@ -654,15 +675,26 @@ fn launch_setup_elevated_win32_with_args(
         if ok == 0 {
             return Err("Kurulum yönetici onayı iptal edildi veya başlatılamadı.".to_string());
         }
+        let mut exit_err: Option<String> = None;
         if sei.h_process != 0 {
             if wait_for_exit {
                 unsafe {
                     let _ = WaitForSingleObject(sei.h_process, INFINITE);
+                    let mut exit_code: u32 = 0;
+                    if GetExitCodeProcess(sei.h_process, &mut exit_code) != 0 && exit_code != 0 {
+                        exit_err = Some(format!(
+                            "Kurulum veya kaldırma başarısız oldu ya da iptal edildi (çıkış kodu: {}).",
+                            exit_code
+                        ));
+                    }
                 }
             }
             unsafe {
                 let _ = CloseHandle(sei.h_process);
             }
+        }
+        if let Some(err) = exit_err {
+            return Err(err);
         }
         Ok(())
     }

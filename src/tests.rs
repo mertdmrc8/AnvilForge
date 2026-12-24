@@ -17,17 +17,19 @@ use crate::default_apps::{
     default_app_registry_entries, default_extensions_for_app, prog_id_for_ext,
 };
 use crate::diagnostics::{
-    clean_cache_in, compute_app_footprints_with_forge, scan_cleanable_cache_in,
-    startup_registry_entry, AUTOSTART_RUN_SUBKEY, AUTOSTART_VALUE_NAME,
+    clean_cache_in, compute_app_footprints_with_forge, default_cleanable_targets,
+    scan_cleanable_cache_in, startup_registry_entry, AUTOSTART_RUN_SUBKEY, AUTOSTART_VALUE_NAME,
 };
 use crate::feedback::{
     build_feedback_markdown, build_github_issue_url, detect_os_label, FeedbackCategory,
     FeedbackDraft, FeedbackTargetApp,
 };
-use crate::preview::inspect_file_preview;
+use crate::preview::{
+    extract_pdf_pages_count, extract_pdf_title, inspect_file_preview, strip_basic_rtf,
+};
 use crate::profile_sync::{
     export_profile_zip_from, import_profile_zip_into, validate_archive_entry_path, ProfileManifest,
-    ProfileRoots, PROFILE_FORMAT_VERSION,
+    ProfileRoots, MAX_PROFILE_FILE_BYTES, PROFILE_FORMAT_VERSION,
 };
 use crate::recent::{
     collect_recent_files_from_sources, filter_recent_entries, remove_recent_from_sources,
@@ -1827,7 +1829,7 @@ fn test_v170_file_preview_diagnostics_cache_clean_and_autostart() {
 
 #[test]
 fn test_v180_bridge_live_vs_previous_session_preview_and_clear() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.1");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.2");
 
     let forbidden = [
         "anvil office suite",
@@ -2056,4 +2058,444 @@ fn test_v180_bridge_live_vs_previous_session_preview_and_clear() {
     assert!(app.last_bridge_preview_rect.is_none());
     assert!(app.last_bridge_clear_btn_rect.is_none());
     assert!(app.last_bridge_status_badge_text.is_none());
+}
+
+#[test]
+fn test_v182_round5_security_utf8_pdf_cache_and_shortcuts() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.2");
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // ---------------------------------------------------------------------
+    // 1. P0 Profil İçe Aktarma Güvenliği: .exe, symlink, Windows ayrılmış adlar,
+    //    sahte zip-bomb — HİÇBİRİ mevcut settings.json dosyasının üzerine yazmamalı!
+    // ---------------------------------------------------------------------
+    for bad_win32_path in [
+        "AnvilForge/CON.json",
+        "AnvilForge/NUL.txt",
+        "AnvilGrid/PRN.cfg",
+        "AnvilWrite/AUX.ini",
+        "AnvilPress/COM1.json",
+        "AnvilPress/LPT9.txt",
+        "AnvilForge/trailing_dot.",
+        "AnvilForge/trailing_space ",
+        "AnvilForge/bad<name>.json",
+        "AnvilForge/bad|name.json",
+        "AnvilForge/bad?name.json",
+        "AnvilForge/bad*name.json",
+        "AnvilForge/ctrl\x07char.json",
+    ] {
+        assert!(
+            validate_archive_entry_path(bad_win32_path).is_err(),
+            "Win32 ayrılmış/geçersiz yol reddedilmeliydi: {}",
+            bad_win32_path
+        );
+    }
+
+    let make_guard_roots = |label: &str| -> (PathBuf, PathBuf, ProfileRoots) {
+        let root_local = tmp.path().join(format!("guard_{}", label));
+        let settings_file = root_local.join("AnvilForge").join("settings.json");
+        std::fs::create_dir_all(settings_file.parent().unwrap()).unwrap();
+        std::fs::write(&settings_file, r#"{"theme":"Light","sentinel":"preserved"}"#).unwrap();
+        let roots = ProfileRoots::new(root_local.clone(), None);
+        (root_local, settings_file, roots)
+    };
+
+    // 1a. .exe / .bat / .ps1 içeren arşiv reddedilmeli ve settings.json korunmalı
+    for (idx, dangerous_entry) in [
+        "AnvilForge/payload.exe",
+        "AnvilGrid/run.bat",
+        "AnvilWrite/script.ps1",
+        "AnvilPress/hook.dll",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let zip_path = tmp.path().join(format!("bad_exec_{}.zip", idx));
+        {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("AnvilForge/settings.json", opts).unwrap();
+            zw.write_all(br#"{"theme":"Midnight","sentinel":"overwritten"}"#)
+                .unwrap();
+            zw.start_file(*dangerous_entry, opts).unwrap();
+            zw.write_all(b"MZ-evil").unwrap();
+            zw.finish().unwrap();
+        }
+        let (_root, sentinel_file, roots) = make_guard_roots(&format!("exec_{}", idx));
+        assert!(
+            import_profile_zip_into(&zip_path, &roots).is_err(),
+            "Tehlikeli uzantılı arşiv reddedilmeliydi: {}",
+            dangerous_entry
+        );
+        assert_eq!(
+            std::fs::read_to_string(&sentinel_file).unwrap(),
+            r#"{"theme":"Light","sentinel":"preserved"}"#,
+            "Reddedilen arşiv mevcut settings.json dosyasını bozmamalı!"
+        );
+    }
+
+    // 1b. Sembolik bağlantı (symlink) girdisi içeren arşiv reddedilmeli
+    {
+        let sym_zip = tmp.path().join("bad_symlink.zip");
+        {
+            let f = std::fs::File::create(&sym_zip).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("AnvilForge/settings.json", opts).unwrap();
+            zw.write_all(br#"{"theme":"Midnight"}"#).unwrap();
+            zw.add_symlink("AnvilForge/link.json", "../../outside.json", opts)
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        let (_root, sentinel_file, roots) = make_guard_roots("symlink");
+        assert!(
+            import_profile_zip_into(&sym_zip, &roots).is_err(),
+            "Sembolik bağlantı içeren arşiv reddedilmeliydi!"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&sentinel_file).unwrap(),
+            r#"{"theme":"Light","sentinel":"preserved"}"#
+        );
+    }
+
+    // 1c. Windows ayrılmış aygıt adı (CON.json, NUL.txt) içeren arşiv reddedilmeli
+    for (idx, res_entry) in ["AnvilForge/CON.json", "AnvilGrid/NUL.txt"]
+        .iter()
+        .enumerate()
+    {
+        let res_zip = tmp.path().join(format!("bad_reserved_{}.zip", idx));
+        {
+            let f = std::fs::File::create(&res_zip).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("AnvilForge/settings.json", opts).unwrap();
+            zw.write_all(br#"{"theme":"Midnight"}"#).unwrap();
+            zw.start_file(*res_entry, opts).unwrap();
+            zw.write_all(b"reserved").unwrap();
+            zw.finish().unwrap();
+        }
+        let (_root, sentinel_file, roots) = make_guard_roots(&format!("reserved_{}", idx));
+        assert!(
+            import_profile_zip_into(&res_zip, &roots).is_err(),
+            "Ayrılmış Win32 aygıt adlı arşiv reddedilmeliydi: {}",
+            res_entry
+        );
+        assert_eq!(
+            std::fs::read_to_string(&sentinel_file).unwrap(),
+            r#"{"theme":"Light","sentinel":"preserved"}"#
+        );
+    }
+
+    // 1d. Sıkıştırma bombası (Stage 2 bellek-içi doğrulama): ilk dosya geçerli olsa bile
+    //     2. dosya 4 MB'ı aştığında (veya sahte başlık boyutuna rağmen akış 4 MB'ı aştığında)
+    //     tek bir dosya bile diske yazılmamalı!
+    {
+        let bomb_zip = tmp.path().join("spoofed_bomb.zip");
+        {
+            let f = std::fs::File::create(&bomb_zip).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("AnvilForge/settings.json", opts).unwrap();
+            zw.write_all(br#"{"theme":"Midnight","sentinel":"overwritten"}"#)
+                .unwrap();
+            zw.start_file("AnvilGrid/bomb.txt", opts).unwrap();
+            let over_limit = vec![b'A'; (MAX_PROFILE_FILE_BYTES as usize) + 16_384];
+            zw.write_all(&over_limit).unwrap();
+            zw.finish().unwrap();
+        }
+        // ZIP başlığındaki uncompressed_size alanını küçük (100 bayt) gösterecek şekilde sahteleştir
+        // ki Stage 1 geçsin ve Stage 2 gerçek akış sıkıştırma bombası korumasını kanıtlasın!
+        let mut raw_zip = std::fs::read(&bomb_zip).unwrap();
+        let needle = ((MAX_PROFILE_FILE_BYTES as u32) + 16_384).to_le_bytes();
+        let spoofed = 100u32.to_le_bytes();
+        let mut patched = 0usize;
+        for pos in 0..raw_zip.len().saturating_sub(4) {
+            if raw_zip[pos..pos + 4] == needle {
+                raw_zip[pos..pos + 4].copy_from_slice(&spoofed);
+                patched += 1;
+            }
+        }
+        assert!(patched >= 1, "Sahte boyut yaması uygulanabilmeli!");
+        std::fs::write(&bomb_zip, &raw_zip).unwrap();
+
+        let (_root, sentinel_file, roots) = make_guard_roots("bomb");
+        assert!(
+            import_profile_zip_into(&bomb_zip, &roots).is_err(),
+            "Sahte boyutlu sıkıştırma bombası Stage 2'de reddedilmeliydi!"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&sentinel_file).unwrap(),
+            r#"{"theme":"Light","sentinel":"preserved"}"#,
+            "Stage 2 sıkıştırma bombası reddedildiğinde mevcut settings.json üzerine yazılmamış olmalı!"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // 2. P0 RTF & Bridge Timestamp UTF-8 Char-Boundary Panik Koruması
+    // ---------------------------------------------------------------------
+    for rtf_edge in [
+        r"{\Şğüöçİı_çok_baytlı_Türkçe_24_sınır_testi}",
+        r"{\fonttbl Şğüöçİı\par}Merhaba \'Şğ\'41\Ş\İ\ü Dünya",
+        r"{\*\generator Şğüöçİı}Metin \'zŞ ve \Ö son",
+        r"{\'ğ\Ş}İstanbul\par Şırnak",
+    ] {
+        let plain = strip_basic_rtf(rtf_edge);
+        assert!(plain.is_char_boundary(plain.len()));
+    }
+    let clean_rtf = strip_basic_rtf(r"{\fonttbl Şğüöçİı}Merhaba \'41 Dünya\par İkinci satır");
+    assert!(clean_rtf.contains("Merhaba A Dünya"));
+    assert!(clean_rtf.contains("İkinci satır"));
+
+    for bad_ts in [
+        "2026-12-24T08:0Ş",
+        "2026-12-24T08:30:0Ş",
+        "2026-12-24T08:Şğ",
+        "2026-12-24T08:30:Şğ",
+        "Şğüö-12-24T08:30:45",
+        "2026-Şğ-24T08:30:45",
+    ] {
+        let formatted = format_bridge_timestamp(bad_ts);
+        assert!(!formatted.is_empty());
+    }
+
+    // ---------------------------------------------------------------------
+    // 3. P1 PDF /Title Octal UTF-16BE + PDFDocEncoding + /Pages /Count Doğruluğu
+    // ---------------------------------------------------------------------
+    // 3a. Octal UTF-16BE Türkçe başlık (\376\377 = FE FF BOM) + satır devamı (\\\n)
+    let octal_pdf = concat!(
+        "%PDF-1.7\n",
+        "1 0 obj << /Title (\\376\\377\\000T\\000\\374\\000r\\\n\\000k\\000\\347\\000e\\000 \\001\\036\\001\\060) >> endobj\n"
+    );
+    assert_eq!(
+        extract_pdf_title(octal_pdf.as_bytes()).as_deref(),
+        Some("Türkçe Ğİ")
+    );
+
+    // 3b. ISO 32000-1 PDFDocEncoding Türkçe başlık (0xD6=Ö, 0xE7=ç, 0x9A=ı)
+    let pdfdoc_bytes: &[u8] = b"%PDF-1.6\n1 0 obj << /Title (Katalog \xD6zet \xE7\x9Akt\x9As\x9A) >> endobj\n";
+    assert_eq!(
+        extract_pdf_title(pdfdoc_bytes).as_deref(),
+        Some("Katalog Özet çıktısı")
+    );
+
+    // 3c. /Type /Outlines /Count 40 ASLA 3 sayfalık PDF'i 40 sayfa yapmamalı!
+    let outline_pdf = concat!(
+        "%PDF-1.7\n",
+        "1 0 obj << /Type /Catalog /Pages 2 0 R /Outlines 10 0 R >> endobj\n",
+        "2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >> endobj\n",
+        "3 0 obj << /Type /Page /Parent 2 0 R >> endobj\n",
+        "4 0 obj << /Type /Page /Parent 2 0 R >> endobj\n",
+        "5 0 obj << /Type /Page /Parent 2 0 R >> endobj\n",
+        "10 0 obj << /Type /Outlines /First 11 0 R /Last 50 0 R /Count 40 >> endobj\n",
+        "%%EOF\n"
+    );
+    assert_eq!(extract_pdf_pages_count(outline_pdf.as_bytes()), Some(3));
+    let outline_pdf_path = tmp.path().join("OutlinesTest.pdf");
+    std::fs::write(&outline_pdf_path, outline_pdf.as_bytes()).unwrap();
+    let prev_outline = inspect_file_preview(&outline_pdf_path);
+    assert!(
+        prev_outline.summary_badges.iter().any(|b| b == "3 Sayfa"),
+        "Doğru sayfa sayısı 3 olmalı: {:?}",
+        prev_outline.summary_badges
+    );
+    assert!(
+        !prev_outline.summary_badges.iter().any(|b| b.contains("40")),
+        "/Outlines /Count 40 sayfa sayısını şişirmemeli: {:?}",
+        prev_outline.summary_badges
+    );
+
+    // ---------------------------------------------------------------------
+    // 4. P1 Önbellek Temizleyici Güvenliği
+    // ---------------------------------------------------------------------
+    let app_data_anvilforge = crate::settings::local_app_data_root().join("AnvilForge");
+    let targets = default_cleanable_targets();
+    assert!(
+        !targets.contains(&app_data_anvilforge),
+        "default_cleanable_targets() ASLA %LOCALAPPDATA%\\AnvilForge kökünü içermemeli!"
+    );
+    let temp_dl_dir = tmp.path().join("AnvilForge_Downloads");
+    std::fs::create_dir_all(&temp_dl_dir).unwrap();
+    std::fs::write(temp_dl_dir.join("part.exe"), b"12345").unwrap();
+    let clean_rep = clean_cache_in(std::slice::from_ref(&temp_dl_dir));
+    assert_eq!(clean_rep.removed_files, 1);
+    assert!(
+        !temp_dl_dir.exists(),
+        "Boşalan geçici AnvilForge_Downloads klasörü temizlenmeli!"
+    );
+
+    // ---------------------------------------------------------------------
+    // 5. P1/P2 Kısayollar (AltGr, FeedbackModal, Esc), Busy Cache Guard & Dar Arayüz
+    // ---------------------------------------------------------------------
+    let ctx = egui::Context::default();
+    let mut app = AnvilForgeApp::new(&ctx);
+    for e in &mut app.apps {
+        e.installed = None;
+    }
+
+    // 5a. Kurulum meşgulken clean_temp_cache_now() erken dönmeli
+    app.forge_busy = Some("Kuruluyor...".to_string());
+    app.clean_temp_cache_now();
+    assert!(
+        app.cache_clean_status
+            .as_ref()
+            .map(|(m, err)| *err && m.contains("temizlenemez"))
+            .unwrap_or(false)
+    );
+    app.forge_busy = None;
+
+    // 5b. Türkçe-Q AltGr+1 (`CTRL | ALT`) ASLA kısayol başlatmamalı; AltGr+K paleti açmamalı!
+    let altgr = Modifiers::CTRL | Modifiers::ALT;
+    app.last_shortcut_launch_target = None;
+    let _ = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 700.0))),
+            modifiers: altgr,
+            events: vec![
+                Event::Key {
+                    key: Key::Num1,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: altgr,
+                },
+                Event::Key {
+                    key: Key::K,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: altgr,
+                },
+            ],
+            ..Default::default()
+        },
+        |c| app.render_frame(c),
+    );
+    assert_eq!(
+        app.last_shortcut_launch_target, None,
+        "AltGr+1 uygulama başlatmamalı!"
+    );
+    assert!(
+        !app.command_palette_open,
+        "AltGr+K komut paletini açmamalı!"
+    );
+
+    // 5c. FeedbackModal açıkken Ctrl+K, Ctrl+, ve F5 modalı devralmamalı!
+    app.active_tab = NavTab::Home;
+    app.open_feedback_modal(FeedbackTargetApp::AnvilForge);
+    let _ = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 700.0))),
+            modifiers: Modifiers::CTRL,
+            events: vec![
+                Event::Key {
+                    key: Key::K,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                },
+                Event::Key {
+                    key: Key::Comma,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                },
+            ],
+            ..Default::default()
+        },
+        |c| app.render_frame(c),
+    );
+    assert!(app.feedback_draft.open, "FeedbackModal açık kalmalı!");
+    assert!(
+        !app.command_palette_open,
+        "FeedbackModal açıkken Ctrl+K komut paletini açmamalı!"
+    );
+    assert_eq!(
+        app.active_tab,
+        NavTab::Home,
+        "FeedbackModal açıkken Ctrl+, sekmeyi değiştirmemeli!"
+    );
+    app.feedback_draft.open = false;
+
+    // 5d. Esc aktif workspace_search metnini temizlemeli
+    app.workspace_search = "rapor".to_string();
+    run_frame(
+        &mut app,
+        &ctx,
+        Vec2::new(1024.0, 700.0),
+        vec![Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(
+        app.workspace_search.is_empty(),
+        "Esc çalışma alanı arama metnini temizlemeli!"
+    );
+
+    // 5e. BatchFinished önceden atlanan Setup.exe hatalarını da toplam hata sayısına katmalı
+    app.batch_update.start([
+        UpdateTarget::App(AppId::AnvilGrid),
+        UpdateTarget::App(AppId::AnvilWrite),
+    ]);
+    app.batch_update
+        .set_state(UpdateTarget::App(AppId::AnvilGrid), BatchItemState::Updated);
+    app.batch_update.set_state(
+        UpdateTarget::App(AppId::AnvilWrite),
+        BatchItemState::Error("Setup.exe yok".to_string()),
+    );
+    app.send_test_bg_event(ForgeBgEvent::BatchFinished {
+        updated_count: 1,
+        error_count: 0,
+        has_self_update: false,
+    });
+    run_frame(&mut app, &ctx, Vec2::new(1024.0, 700.0), vec![]);
+    assert!(
+        app.status_banner
+            .as_ref()
+            .map(|(m, is_err)| *is_err && m.contains("1 hata"))
+            .unwrap_or(false),
+        "Önceden atlanan hatalar BatchFinished özetine yansımalı: {:?}",
+        app.status_banner
+    );
+    app.batch_update.clear();
+
+    // 5f. Dar 640x500 pencerede güncelleme şeridi ve Varsayılan Programlar kartı taşmamalı
+    if let Some(e) = app.app_entry_mut(AppId::AnvilGrid) {
+        e.installed = Some(InstalledInfo {
+            exe_path: tmp.path().join("AnvilGrid.exe"),
+            version: Some("8.5.0".into()),
+            is_custom_path: false,
+            uninstaller_path: None,
+        });
+        e.latest_version = Some("8.9.0".into());
+        e.latest_is_setup = true;
+    }
+    app.active_tab = NavTab::Home;
+    run_frame(&mut app, &ctx, Vec2::new(640.0, 500.0), vec![]);
+    let upd_r = app
+        .last_update_banner_rect
+        .expect("Dar pencerede güncelleme şeridi çizilmeli!");
+    assert!(upd_r.max.x <= 642.0, "Dar güncelleme şeridi taştı: {:?}", upd_r);
+
+    app.active_tab = NavTab::Settings;
+    run_frame(&mut app, &ctx, Vec2::new(640.0, 500.0), vec![]);
+    let def_r = app
+        .last_default_apps_card_rect
+        .expect("Dar pencerede Varsayılan Programlar kartı çizilmeli!");
+    assert!(
+        def_r.max.x <= 642.0,
+        "Dar Varsayılan Programlar kartı taştı: {:?}",
+        def_r
+    );
 }

@@ -297,19 +297,22 @@ fn inspect_pdf(
         badges.push("PDF".to_string());
     }
 
-    let direct_pages = count_pdf_page_objects(&head) + count_pdf_page_objects(&tail);
     let pages_count_hint = extract_pdf_pages_count(&head)
         .into_iter()
         .chain(extract_pdf_pages_count(&tail))
         .max();
-    let approx_pages = match (direct_pages, pages_count_hint) {
-        (d, Some(h)) if !scanned_full || d == 0 => h.max(d),
-        (d, Some(h)) => d.max(h),
-        (d, None) => d,
+    let approx_pages = if let Some(verified_pages) = pages_count_hint {
+        verified_pages
+    } else {
+        count_pdf_page_objects(&head) + count_pdf_page_objects(&tail)
     };
 
     if approx_pages > 0 {
-        let prefix = if scanned_full { "" } else { "~" };
+        let prefix = if scanned_full || pages_count_hint.is_some() {
+            ""
+        } else {
+            "~"
+        };
         badges.push(format!("{}{} Sayfa", prefix, approx_pages));
     }
     badges.push(format_bytes_tr(size_bytes));
@@ -429,25 +432,23 @@ fn read_zip_entry_capped(
     let file = File::open(zip_path).map_err(|e| e.to_string())?;
     let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
 
-    let matched_idx = (0..archive.len()).find(|&i| {
-        archive
-            .by_index(i)
-            .ok()
-            .map(|e| e.name().replace('\\', "/").eq_ignore_ascii_case(target_name))
-            .unwrap_or(false)
-    });
+    let matched_idx = archive
+        .file_names()
+        .enumerate()
+        .find(|(_, name)| name.replace('\\', "/").eq_ignore_ascii_case(target_name))
+        .map(|(i, _)| i);
     let idx = matched_idx.ok_or_else(|| format!("Arşiv girdisi bulunamadı: {}", target_name))?;
     let entry = archive.by_index(idx).map_err(|e| e.to_string())?;
-    let orig_size = entry.size();
-    let mut buf = Vec::with_capacity((orig_size.min(max_bytes)) as usize);
+    let mut buf = Vec::with_capacity((entry.size().min(max_bytes) as usize).saturating_add(1));
     entry
-        .take(max_bytes)
+        .take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| e.to_string())?;
-    Ok((
-        String::from_utf8_lossy(&buf).into_owned(),
-        orig_size > max_bytes,
-    ))
+    let truncated = (buf.len() as u64) > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes as usize);
+    }
+    Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))
 }
 
 fn extract_xlsx_sheet_names(xml: &str) -> Vec<String> {
@@ -777,39 +778,124 @@ fn count_pdf_page_objects(bytes: &[u8]) -> usize {
     count
 }
 
-fn extract_pdf_pages_count(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn extract_pdf_pages_count(bytes: &[u8]) -> Option<usize> {
     let mut max_count: Option<usize> = None;
     let mut i = 0usize;
-    let needle = b"/Count";
-    while i + needle.len() < bytes.len() {
-        let Some(rel) = find_subslice(&bytes[i..], needle) else {
+    let type_needle = b"/Type";
+
+    while i + type_needle.len() < bytes.len() {
+        let Some(rel) = find_subslice(&bytes[i..], type_needle) else {
             break;
         };
-        let mut p = i + rel + needle.len();
-        if p < bytes.len() && bytes[p].is_ascii_whitespace() {
-            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-                p += 1;
-            }
-            let num_start = p;
-            while p < bytes.len() && bytes[p].is_ascii_digit() {
-                p += 1;
-            }
-            if p > num_start {
-                if let Ok(s) = std::str::from_utf8(&bytes[num_start..p]) {
-                    if let Ok(val) = s.parse::<usize>() {
-                        if val > 0 && val <= 100_000 {
-                            max_count = Some(max_count.map_or(val, |m| m.max(val)));
-                        }
+        let type_pos = i + rel;
+        let mut p = type_pos + type_needle.len();
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if bytes[p..].starts_with(b"/Pages") {
+            let after_pages = p + 6;
+            let boundary_ok =
+                after_pages >= bytes.len() || !bytes[after_pages].is_ascii_alphanumeric();
+            if boundary_ok {
+                if let Some((dict_start, dict_end)) = find_enclosing_pdf_dict(bytes, type_pos) {
+                    if let Some(cnt) = extract_top_level_count_in_dict(&bytes[dict_start..dict_end])
+                    {
+                        max_count = Some(max_count.map_or(cnt, |m| m.max(cnt)));
                     }
                 }
             }
         }
-        i = p.max(i + rel + 1);
+        i = p.max(type_pos + 1);
     }
     max_count
 }
 
-fn extract_pdf_title(bytes: &[u8]) -> Option<String> {
+fn find_enclosing_pdf_dict(bytes: &[u8], anchor: usize) -> Option<(usize, usize)> {
+    const MAX_SCAN: usize = 8192;
+    let min_back = anchor.saturating_sub(MAX_SCAN);
+    let mut nested = 0usize;
+    let mut dict_start: Option<usize> = None;
+    let mut b = anchor;
+    while b >= min_back + 2 {
+        if bytes[b - 2] == b'>' && bytes[b - 1] == b'>' {
+            nested += 1;
+            b -= 2;
+        } else if bytes[b - 2] == b'<' && bytes[b - 1] == b'<' {
+            if nested == 0 {
+                dict_start = Some(b);
+                break;
+            }
+            nested -= 1;
+            b -= 2;
+        } else {
+            b -= 1;
+        }
+    }
+    let start = dict_start?;
+
+    let max_fwd = (anchor + MAX_SCAN).min(bytes.len());
+    let mut nested_fwd = 0usize;
+    let mut f = anchor;
+    while f + 1 < max_fwd {
+        if bytes[f] == b'<' && bytes[f + 1] == b'<' {
+            nested_fwd += 1;
+            f += 2;
+        } else if bytes[f] == b'>' && bytes[f + 1] == b'>' {
+            if nested_fwd == 0 {
+                return Some((start, f));
+            }
+            nested_fwd -= 1;
+            f += 2;
+        } else {
+            f += 1;
+        }
+    }
+    None
+}
+
+fn extract_top_level_count_in_dict(dict_body: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    let mut nested = 0usize;
+    while i < dict_body.len() {
+        if i + 1 < dict_body.len() && dict_body[i] == b'<' && dict_body[i + 1] == b'<' {
+            nested += 1;
+            i += 2;
+            continue;
+        }
+        if i + 1 < dict_body.len() && dict_body[i] == b'>' && dict_body[i + 1] == b'>' {
+            nested = nested.saturating_sub(1);
+            i += 2;
+            continue;
+        }
+        if nested == 0 && dict_body[i..].starts_with(b"/Count") {
+            let mut p = i + 6;
+            if p < dict_body.len() && dict_body[p].is_ascii_whitespace() {
+                while p < dict_body.len() && dict_body[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                let num_start = p;
+                while p < dict_body.len() && dict_body[p].is_ascii_digit() {
+                    p += 1;
+                }
+                if p > num_start {
+                    if let Ok(s) = std::str::from_utf8(&dict_body[num_start..p]) {
+                        if let Ok(val) = s.parse::<usize>() {
+                            if val > 0 && val <= 100_000 {
+                                return Some(val);
+                            }
+                        }
+                    }
+                }
+            }
+            i = p;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn extract_pdf_title(bytes: &[u8]) -> Option<String> {
     let needle = b"/Title";
     let mut i = 0usize;
     while i + needle.len() < bytes.len() {
@@ -830,13 +916,60 @@ fn extract_pdf_title(bytes: &[u8]) -> Option<String> {
                 if b == b'\\' && p + 1 < bytes.len() {
                     let next = bytes[p + 1];
                     match next {
-                        b'n' => raw.push(b'\n'),
-                        b'r' => raw.push(b'\r'),
-                        b't' => raw.push(b'\t'),
-                        b'(' | b')' | b'\\' => raw.push(next),
-                        _ => raw.push(next),
+                        b'n' => {
+                            raw.push(b'\n');
+                            p += 2;
+                        }
+                        b'r' => {
+                            raw.push(b'\r');
+                            p += 2;
+                        }
+                        b't' => {
+                            raw.push(b'\t');
+                            p += 2;
+                        }
+                        b'b' => {
+                            raw.push(0x08);
+                            p += 2;
+                        }
+                        b'f' => {
+                            raw.push(0x0C);
+                            p += 2;
+                        }
+                        b'\r' => {
+                            p += if p + 2 < bytes.len() && bytes[p + 2] == b'\n' {
+                                3
+                            } else {
+                                2
+                            };
+                        }
+                        b'\n' => {
+                            p += 2;
+                        }
+                        b'0'..=b'7' => {
+                            let mut val: u16 = (next - b'0') as u16;
+                            let mut consumed = 2usize;
+                            while consumed < 4 && p + consumed < bytes.len() {
+                                let d = bytes[p + consumed];
+                                if (b'0'..=b'7').contains(&d) {
+                                    val = (val << 3) | ((d - b'0') as u16);
+                                    consumed += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            raw.push((val & 0xFF) as u8);
+                            p += consumed;
+                        }
+                        b'(' | b')' | b'\\' => {
+                            raw.push(next);
+                            p += 2;
+                        }
+                        _ => {
+                            raw.push(next);
+                            p += 2;
+                        }
                     }
-                    p += 2;
                     continue;
                 }
                 if b == b'(' {
@@ -886,6 +1019,55 @@ fn extract_pdf_title(bytes: &[u8]) -> Option<String> {
     None
 }
 
+fn decode_pdf_doc_encoding_byte(b: u8) -> Option<char> {
+    match b {
+        0x00..=0x17 | 0x20..=0x7E => Some(b as char),
+        0x18 => Some('\u{02D8}'),
+        0x19 => Some('\u{02C7}'),
+        0x1A => Some('\u{02C6}'),
+        0x1B => Some('\u{02D9}'),
+        0x1C => Some('\u{02DD}'),
+        0x1D => Some('\u{02DB}'),
+        0x1E => Some('\u{02DA}'),
+        0x1F => Some('\u{02DC}'),
+        0x7F | 0x9F => None,
+        0x80 => Some('\u{2022}'),
+        0x81 => Some('\u{2020}'),
+        0x82 => Some('\u{2021}'),
+        0x83 => Some('\u{2026}'),
+        0x84 => Some('\u{2014}'),
+        0x85 => Some('\u{2013}'),
+        0x86 => Some('\u{0192}'),
+        0x87 => Some('\u{2044}'),
+        0x88 => Some('\u{2039}'),
+        0x89 => Some('\u{203A}'),
+        0x8A => Some('\u{2212}'),
+        0x8B => Some('\u{2030}'),
+        0x8C => Some('\u{201E}'),
+        0x8D => Some('\u{201C}'),
+        0x8E => Some('\u{201D}'),
+        0x8F => Some('\u{2018}'),
+        0x90 => Some('\u{2019}'),
+        0x91 => Some('\u{201A}'),
+        0x92 => Some('\u{2122}'),
+        0x93 => Some('\u{FB01}'),
+        0x94 => Some('\u{FB02}'),
+        0x95 => Some('\u{0141}'),
+        0x96 => Some('\u{0152}'),
+        0x97 => Some('\u{0160}'),
+        0x98 => Some('\u{0178}'),
+        0x99 => Some('\u{017D}'),
+        0x9A => Some('\u{0131}'),
+        0x9B => Some('\u{0142}'),
+        0x9C => Some('\u{0153}'),
+        0x9D => Some('\u{0161}'),
+        0x9E => Some('\u{017E}'),
+        0xA0 => Some('\u{20AC}'),
+        0xAD => None,
+        0xA1..=0xFF => char::from_u32(b as u32),
+    }
+}
+
 fn decode_pdf_string_bytes(raw: &[u8]) -> String {
     if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
         let u16s: Vec<u16> = raw[2..]
@@ -894,7 +1076,15 @@ fn decode_pdf_string_bytes(raw: &[u8]) -> String {
             .collect();
         return String::from_utf16_lossy(&u16s);
     }
-    String::from_utf8_lossy(raw).into_owned()
+    if raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+        return String::from_utf8_lossy(&raw[3..]).into_owned();
+    }
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return s.to_string();
+    }
+    raw.iter()
+        .filter_map(|&b| decode_pdf_doc_encoding_byte(b))
+        .collect()
 }
 
 fn hex_val(b: u8) -> u8 {
@@ -913,7 +1103,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn strip_basic_rtf(input: &str) -> String {
+pub(crate) fn strip_basic_rtf(input: &str) -> String {
     let mut out = String::with_capacity(input.len() / 2);
     let bytes = input.as_bytes();
     let mut i = 0usize;
@@ -927,11 +1117,11 @@ fn strip_basic_rtf(input: &str) -> String {
                 depth += 1;
                 // Üst veri gruplarını (fonttbl, colortbl, stylesheet, info) atla
                 if skip_group_depth.is_none() {
-                    let peek = &input[i + 1..input.len().min(i + 24)];
-                    if peek.starts_with(r"\fonttbl")
-                        || peek.starts_with(r"\colortbl")
-                        || peek.starts_with(r"\stylesheet")
-                        || peek.starts_with(r"\*\")
+                    let peek = &bytes[i + 1..bytes.len().min(i + 24)];
+                    if peek.starts_with(b"\\fonttbl")
+                        || peek.starts_with(b"\\colortbl")
+                        || peek.starts_with(b"\\stylesheet")
+                        || peek.starts_with(b"\\*\\")
                     {
                         skip_group_depth = Some(depth);
                     }
@@ -956,7 +1146,11 @@ fn strip_basic_rtf(input: &str) -> String {
                         out.push(next as char);
                     }
                     i += 1;
-                } else if next == b'\'' && i + 2 < bytes.len() {
+                } else if next == b'\''
+                    && i + 2 < bytes.len()
+                    && bytes[i + 1].is_ascii_hexdigit()
+                    && bytes[i + 2].is_ascii_hexdigit()
+                {
                     let val = (hex_val(bytes[i + 1]) << 4) | hex_val(bytes[i + 2]);
                     if skip_group_depth.is_none() && val >= 0x20 {
                         out.push(val as char);
@@ -987,21 +1181,21 @@ fn strip_basic_rtf(input: &str) -> String {
                         }
                     }
                 } else {
-                    i += 1;
+                    i += input[i..].chars().next().map_or(1, char::len_utf8);
                 }
             }
             b'\r' | b'\n' => {
                 i += 1;
             }
             _ => {
-                if skip_group_depth.is_none() {
-                    if let Some(ch) = input[i..].chars().next() {
+                if let Some(ch) = input[i..].chars().next() {
+                    if skip_group_depth.is_none() {
                         out.push(ch);
-                        i += ch.len_utf8();
-                        continue;
                     }
+                    i += ch.len_utf8();
+                } else {
+                    i += 1;
                 }
-                i += 1;
             }
         }
     }
