@@ -1827,7 +1827,7 @@ fn test_v170_file_preview_diagnostics_cache_clean_and_autostart() {
 
 #[test]
 fn test_v180_bridge_live_vs_previous_session_preview_and_clear() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.0");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.1");
 
     let forbidden = [
         "anvil office suite",

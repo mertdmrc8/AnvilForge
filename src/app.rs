@@ -1736,10 +1736,13 @@ impl AnvilForgeApp {
                             Vec2::splat(12.0),
                         );
                         paint_icon(ui.painter(), icon_r, Icon::Search, top_muted_col);
-                        let clip = ui.painter().with_clip_rect(Rect::from_min_max(
-                            Pos2::new(icon_r.max.x + 5.0, sr.min.y),
-                            Pos2::new(sr.max.x - 42.0, sr.max.y),
-                        ));
+                        let clip = ui.painter().with_clip_rect(
+                            Rect::from_min_max(
+                                Pos2::new(icon_r.max.x + 5.0, sr.min.y),
+                                Pos2::new(sr.max.x - 42.0, sr.max.y),
+                            )
+                            .intersect(ui.clip_rect()),
+                        );
                         clip.text(
                             Pos2::new(icon_r.max.x + 6.0, sr.center().y),
                             Align2::LEFT_CENTER,
@@ -2078,10 +2081,13 @@ impl AnvilForgeApp {
                             Pos2::new(hdr_r.max.x - 11.0, hdr_r.center().y),
                             Vec2::splat(20.0),
                         );
-                        let hdr_clip = ui.painter().with_clip_rect(Rect::from_min_max(
-                            hdr_r.min,
-                            Pos2::new(add_btn_r.min.x - 4.0, hdr_r.max.y),
-                        ));
+                        let hdr_clip = ui.painter().with_clip_rect(
+                            Rect::from_min_max(
+                                hdr_r.min,
+                                Pos2::new(add_btn_r.min.x - 4.0, hdr_r.max.y),
+                            )
+                            .intersect(ui.clip_rect()),
+                        );
                         hdr_clip.text(
                             Pos2::new(hdr_r.min.x + 4.0, hdr_r.center().y),
                             Align2::LEFT_CENTER,
@@ -2216,10 +2222,13 @@ impl AnvilForgeApp {
                                                 ((text_right - (icon_r.max.x + 7.0)) / 6.6).max(6.0)
                                                     as usize;
                                             let disp = truncate_ellipsis(&name, max_c);
-                                            let clip = ui.painter().with_clip_rect(Rect::from_min_max(
-                                                Pos2::new(icon_r.max.x + 6.0, row_r.min.y),
-                                                Pos2::new(text_right, row_r.max.y),
-                                            ));
+                                            let clip = ui.painter().with_clip_rect(
+                                                Rect::from_min_max(
+                                                    Pos2::new(icon_r.max.x + 6.0, row_r.min.y),
+                                                    Pos2::new(text_right, row_r.max.y),
+                                                )
+                                                .intersect(ui.clip_rect()),
+                                            );
                                             clip.text(
                                                 Pos2::new(icon_r.max.x + 7.0, row_r.center().y),
                                                 Align2::LEFT_CENTER,
@@ -2358,7 +2367,9 @@ impl AnvilForgeApp {
                             3.5,
                             pal.grid_green_bright,
                         );
-                        let clip = ui.painter().with_clip_rect(r.shrink2(Vec2::new(8.0, 2.0)));
+                        let clip = ui
+                            .painter()
+                            .with_clip_rect(r.shrink2(Vec2::new(8.0, 2.0)).intersect(ui.clip_rect()));
                         clip.text(
                             Pos2::new(r.min.x + 23.0, r.min.y + 17.0),
                             Align2::LEFT_CENTER,
@@ -2417,10 +2428,13 @@ impl AnvilForgeApp {
                                 pal.icon_stroke
                             },
                         );
-                        let fb_clip = ui.painter().with_clip_rect(Rect::from_min_max(
-                            Pos2::new(ic_r.max.x + 6.0, fb_r.min.y),
-                            Pos2::new(fb_r.max.x - 8.0, fb_r.max.y),
-                        ));
+                        let fb_clip = ui.painter().with_clip_rect(
+                            Rect::from_min_max(
+                                Pos2::new(ic_r.max.x + 6.0, fb_r.min.y),
+                                Pos2::new(fb_r.max.x - 8.0, fb_r.max.y),
+                            )
+                            .intersect(ui.clip_rect()),
+                        );
                         fb_clip.text(
                             Pos2::new(ic_r.max.x + 8.0, fb_r.center().y),
                             Align2::LEFT_CENTER,
@@ -2763,10 +2777,13 @@ impl AnvilForgeApp {
                     );
                     paint_template_mini_preview(ui.painter(), stage_r, tpl, brand);
 
-                    let clip = ui.painter().with_clip_rect(Rect::from_min_max(
-                        Pos2::new(r.min.x + 8.0, stage_r.max.y + 4.0),
-                        Pos2::new(r.max.x - 8.0, r.max.y - 6.0),
-                    ));
+                    let clip = ui.painter().with_clip_rect(
+                        Rect::from_min_max(
+                            Pos2::new(r.min.x + 8.0, stage_r.max.y + 4.0),
+                            Pos2::new(r.max.x - 8.0, r.max.y - 6.0),
+                        )
+                        .intersect(ui.clip_rect()),
+                    );
                     clip.text(
                         Pos2::new(r.min.x + 10.0, stage_r.max.y + 15.0),
                         Align2::LEFT_CENTER,
@@ -2940,10 +2957,14 @@ impl AnvilForgeApp {
             pal.text_muted,
         );
 
-        let title_clip = ui.painter().with_clip_rect(Rect::from_min_max(
-            Pos2::new(text_x, header_rect.min.y),
-            Pos2::new((hint_rect.min.x - 6.0).max(text_x + 40.0), header_rect.min.y + 24.0),
-        ));
+        let parent_clip = ui.clip_rect();
+        let title_clip = ui.painter().with_clip_rect(
+            Rect::from_min_max(
+                Pos2::new(text_x, header_rect.min.y),
+                Pos2::new((hint_rect.min.x - 6.0).max(text_x + 40.0), header_rect.min.y + 24.0),
+            )
+            .intersect(parent_clip),
+        );
         title_clip.text(
             Pos2::new(text_x, header_rect.min.y + 13.0),
             Align2::LEFT_CENTER,
@@ -2951,10 +2972,13 @@ impl AnvilForgeApp {
             bold_font(15.0),
             pal.text_primary,
         );
-        let sub_clip = ui.painter().with_clip_rect(Rect::from_min_max(
-            Pos2::new(text_x, header_rect.min.y + 22.0),
-            Pos2::new(header_rect.max.x, header_rect.max.y),
-        ));
+        let sub_clip = ui.painter().with_clip_rect(
+            Rect::from_min_max(
+                Pos2::new(text_x, header_rect.min.y + 22.0),
+                Pos2::new(header_rect.max.x, header_rect.max.y),
+            )
+            .intersect(parent_clip),
+        );
         sub_clip.text(
             Pos2::new(text_x, header_rect.min.y + 32.0),
             Align2::LEFT_CENTER,
@@ -2973,7 +2997,7 @@ impl AnvilForgeApp {
                 .max_rect(mid_rect)
                 .layout(egui::Layout::top_down(egui::Align::LEFT)),
         );
-        mid_child.set_clip_rect(mid_rect);
+        mid_child.set_clip_rect(mid_rect.intersect(parent_clip));
         let badge_text = entry.status_badge_tr();
         let (badge_bg, badge_fg) = if entry.id.is_coming_soon() {
             (
@@ -3019,7 +3043,7 @@ impl AnvilForgeApp {
             inner.max,
         );
         let mut foot_child = ui.new_child(egui::UiBuilder::new().max_rect(footer_rect));
-        foot_child.set_clip_rect(footer_rect);
+        foot_child.set_clip_rect(footer_rect.intersect(parent_clip));
         foot_child.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if entry.id.is_coming_soon() {
@@ -3593,10 +3617,13 @@ impl AnvilForgeApp {
 
                     let text_left = badge_r.max.x + 10.0;
                     let text_right = controls_left.max(text_left + 40.0);
-                    let text_clip = ui.painter().with_clip_rect(Rect::from_min_max(
-                        Pos2::new(text_left, row_rect.min.y),
-                        Pos2::new(text_right, row_rect.max.y),
-                    ));
+                    let text_clip = ui.painter().with_clip_rect(
+                        Rect::from_min_max(
+                            Pos2::new(text_left, row_rect.min.y),
+                            Pos2::new(text_right, row_rect.max.y),
+                        )
+                        .intersect(ui.clip_rect()),
+                    );
                     let max_name_chars = ((text_right - text_left) / 7.2).max(10.0) as usize;
                     let disp_name = truncate_ellipsis(&item.file_name, max_name_chars);
                     text_clip.text(
@@ -3839,10 +3866,13 @@ impl AnvilForgeApp {
                             let text_avail = (rect.max.x - (mini.max.x + 20.0)).max(60.0);
                             let max_desc = (text_avail / 5.9).max(16.0) as usize;
                             let desc_cut = truncate_ellipsis(mode.desc_tr(), max_desc);
-                            let clip = ui.painter().with_clip_rect(Rect::from_min_max(
-                                Pos2::new(mini.max.x + 10.0, rect.min.y),
-                                Pos2::new(rect.max.x - 8.0, rect.max.y),
-                            ));
+                            let clip = ui.painter().with_clip_rect(
+                                Rect::from_min_max(
+                                    Pos2::new(mini.max.x + 10.0, rect.min.y),
+                                    Pos2::new(rect.max.x - 8.0, rect.max.y),
+                                )
+                                .intersect(ui.clip_rect()),
+                            );
                             clip.text(
                                 Pos2::new(mini.max.x + 12.0, rect.min.y + 16.0),
                                 Align2::LEFT_CENTER,
@@ -4938,10 +4968,13 @@ impl AnvilForgeApp {
 
                     let text_left = badge_r.max.x + 10.0;
                     let text_right = controls_left.max(text_left + 40.0);
-                    let text_clip = ui.painter().with_clip_rect(Rect::from_min_max(
-                        Pos2::new(text_left, row_rect.min.y),
-                        Pos2::new(text_right, row_rect.max.y),
-                    ));
+                    let text_clip = ui.painter().with_clip_rect(
+                        Rect::from_min_max(
+                            Pos2::new(text_left, row_rect.min.y),
+                            Pos2::new(text_right, row_rect.max.y),
+                        )
+                        .intersect(ui.clip_rect()),
+                    );
                     let max_name_chars = ((text_right - text_left) / 7.2).max(10.0) as usize;
                     let disp_name = truncate_ellipsis(&item.file_name, max_name_chars);
                     text_clip.text(
@@ -5421,10 +5454,13 @@ impl AnvilForgeApp {
 
                                     let text_left = r.min.x + 12.0;
                                     let text_right = (right_limit - 10.0).max(text_left + 40.0);
-                                    let clip = ui.painter().with_clip_rect(Rect::from_min_max(
-                                        Pos2::new(text_left, r.min.y),
-                                        Pos2::new(text_right, r.max.y),
-                                    ));
+                                    let clip = ui.painter().with_clip_rect(
+                                        Rect::from_min_max(
+                                            Pos2::new(text_left, r.min.y),
+                                            Pos2::new(text_right, r.max.y),
+                                        )
+                                        .intersect(ui.clip_rect()),
+                                    );
                                     let max_t = ((text_right - text_left) / 7.0).max(12.0) as usize;
                                     let max_s = ((text_right - text_left) / 5.8).max(14.0) as usize;
                                     clip.text(
@@ -6222,7 +6258,9 @@ impl AnvilForgeApp {
                                         } else {
                                             pal.text_primary
                                         };
-                                        let clip = cell_rect.shrink2(Vec2::new(5.0, 1.0));
+                                        let clip = cell_rect
+                                            .shrink2(Vec2::new(5.0, 1.0))
+                                            .intersect(painter.clip_rect());
                                         painter.with_clip_rect(clip).text(
                                             Pos2::new(clip.min.x, cell_rect.center().y),
                                             Align2::LEFT_CENTER,
@@ -6930,10 +6968,13 @@ fn sidebar_nav_item(
         } else {
             rect.max.x - 8.0
         };
-        let clip = ui.painter().with_clip_rect(Rect::from_min_max(
-            Pos2::new(icon_r.max.x + 8.0, rect.min.y),
-            Pos2::new(text_max_x, rect.max.y),
-        ));
+        let clip = ui.painter().with_clip_rect(
+            Rect::from_min_max(
+                Pos2::new(icon_r.max.x + 8.0, rect.min.y),
+                Pos2::new(text_max_x, rect.max.y),
+            )
+            .intersect(ui.clip_rect()),
+        );
         clip.text(
             Pos2::new(icon_r.max.x + 10.0, rect.center().y),
             Align2::LEFT_CENTER,
