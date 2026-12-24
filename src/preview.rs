@@ -29,6 +29,7 @@ pub struct FilePreviewInfo {
     pub path: PathBuf,
     pub file_name: String,
     pub extension: String,
+    pub file_exists: bool,
     pub size_bytes: u64,
     pub modified_label: String,
     pub target_app: Option<AppId>,
@@ -55,6 +56,7 @@ pub fn inspect_file_preview(path: &Path) -> FilePreviewInfo {
             path: path.to_path_buf(),
             file_name,
             extension,
+            file_exists: false,
             size_bytes: 0,
             modified_label: "Bilinmiyor".to_string(),
             target_app,
@@ -70,6 +72,7 @@ pub fn inspect_file_preview(path: &Path) -> FilePreviewInfo {
             path: path.to_path_buf(),
             file_name,
             extension,
+            file_exists: false,
             size_bytes: 0,
             modified_label: format_modified_time(meta.modified().ok()),
             target_app,
@@ -118,6 +121,7 @@ pub fn inspect_file_preview(path: &Path) -> FilePreviewInfo {
         path: path.to_path_buf(),
         file_name,
         extension,
+        file_exists: true,
         size_bytes,
         modified_label,
         target_app,
@@ -239,9 +243,13 @@ fn inspect_ods(
 ) {
     badges.push("ODS".to_string());
     match read_zip_entry_capped(path, "content.xml", MAX_ZIP_XML_BYTES) {
-        Ok((xml, _)) => {
+        Ok((xml, truncated)) => {
             let sheets = extract_ods_sheet_names(&xml);
-            badges.push(format!("{} Sayfa", sheets.len()));
+            badges.push(if truncated {
+                format!("{}+ Sayfa", sheets.len())
+            } else {
+                format!("{} Sayfa", sheets.len())
+            });
             badges.push(format_bytes_tr(size_bytes));
             if sheets.is_empty() {
                 lines.push("Tablo sayfası adı bulunamadı.".to_string());
@@ -574,7 +582,13 @@ fn collect_docx_text_runs(para_xml: &str) -> String {
             break;
         }
         let next_b = bytes[after];
-        if next_b != b'>' && next_b != b' ' && next_b != b'\t' && next_b != b'\n' && next_b != b'\r' {
+        if next_b != b'>'
+            && next_b != b' '
+            && next_b != b'\t'
+            && next_b != b'\n'
+            && next_b != b'\r'
+            && next_b != b'/'
+        {
             pos = after;
             continue;
         }
@@ -582,6 +596,10 @@ fn collect_docx_text_runs(para_xml: &str) -> String {
             break;
         };
         let text_start = start + gt_rel + 1;
+        if para_xml[start..start + gt_rel].trim_end().ends_with('/') {
+            pos = text_start;
+            continue;
+        }
         let Some(close_rel) = para_xml[text_start..].find("</w:t>") else {
             break;
         };
@@ -689,7 +707,8 @@ fn strip_xml_tags(s: &str) -> String {
     out
 }
 
-fn decode_xml_entities(s: &str) -> String {
+pub(crate) fn decode_xml_entities(s: &str) -> String {
+    const MAX_ENTITY_LEN: usize = 12;
     if !s.contains('&') {
         return s.to_string();
     }
@@ -698,7 +717,19 @@ fn decode_xml_entities(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
+        let search_limit = after
+            .char_indices()
+            .nth(MAX_ENTITY_LEN + 1)
+            .map(|(i, _)| i)
+            .unwrap_or(after.len());
+        let window = &after[..search_limit];
+        let valid_semi = window.find(';').filter(|&semi| {
+            semi > 0
+                && !window[..semi]
+                    .chars()
+                    .any(|c| c == '&' || c.is_whitespace())
+        });
+        if let Some(semi) = valid_semi {
             let entity = &after[..semi];
             match entity {
                 "amp" => out.push('&'),
@@ -711,6 +742,10 @@ fn decode_xml_entities(s: &str) -> String {
                         if let Some(c) = char::from_u32(cp) {
                             out.push(c);
                         }
+                    } else {
+                        out.push('&');
+                        out.push_str(entity);
+                        out.push(';');
                     }
                 }
                 _ if entity.starts_with('#') => {
@@ -718,6 +753,10 @@ fn decode_xml_entities(s: &str) -> String {
                         if let Some(c) = char::from_u32(cp) {
                             out.push(c);
                         }
+                    } else {
+                        out.push('&');
+                        out.push_str(entity);
+                        out.push(';');
                     }
                 }
                 _ => {
@@ -1103,18 +1142,60 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+fn decode_windows_1254_byte(b: u8) -> Option<char> {
+    match b {
+        0x20..=0x7E => Some(b as char),
+        0x80 => Some('\u{20AC}'),
+        0x82 => Some('\u{201A}'),
+        0x83 => Some('\u{0192}'),
+        0x84 => Some('\u{201E}'),
+        0x85 => Some('\u{2026}'),
+        0x86 => Some('\u{2020}'),
+        0x87 => Some('\u{2021}'),
+        0x88 => Some('\u{02C6}'),
+        0x89 => Some('\u{2030}'),
+        0x8A => Some('\u{0160}'),
+        0x8B => Some('\u{2039}'),
+        0x8C => Some('\u{0152}'),
+        0x91 => Some('\u{2018}'),
+        0x92 => Some('\u{2019}'),
+        0x93 => Some('\u{201C}'),
+        0x94 => Some('\u{201D}'),
+        0x95 => Some('\u{2022}'),
+        0x96 => Some('\u{2013}'),
+        0x97 => Some('\u{2014}'),
+        0x98 => Some('\u{02DC}'),
+        0x99 => Some('\u{2122}'),
+        0x9A => Some('\u{0161}'),
+        0x9B => Some('\u{203A}'),
+        0x9C => Some('\u{0153}'),
+        0x9F => Some('\u{0178}'),
+        0xD0 => Some('\u{011E}'), // Ğ
+        0xDD => Some('\u{0130}'), // İ
+        0xDE => Some('\u{015E}'), // Ş
+        0xF0 => Some('\u{011F}'), // ğ
+        0xFD => Some('\u{0131}'), // ı
+        0xFE => Some('\u{015F}'), // ş
+        0xA0..=0xFF => char::from_u32(b as u32),
+        _ => None,
+    }
+}
+
 pub(crate) fn strip_basic_rtf(input: &str) -> String {
     let mut out = String::with_capacity(input.len() / 2);
     let bytes = input.as_bytes();
     let mut i = 0usize;
     let mut skip_group_depth: Option<usize> = None;
     let mut depth = 0usize;
+    let mut uc_skip: usize = 1;
+    let mut uc_stack: Vec<usize> = Vec::new();
 
     while i < bytes.len() {
         let b = bytes[i];
         match b {
             b'{' => {
                 depth += 1;
+                uc_stack.push(uc_skip);
                 // Üst veri gruplarını (fonttbl, colortbl, stylesheet, info) atla
                 if skip_group_depth.is_none() {
                     let peek = &bytes[i + 1..bytes.len().min(i + 24)];
@@ -1133,6 +1214,9 @@ pub(crate) fn strip_basic_rtf(input: &str) -> String {
                     skip_group_depth = None;
                 }
                 depth = depth.saturating_sub(1);
+                if let Some(prev_uc) = uc_stack.pop() {
+                    uc_skip = prev_uc;
+                }
                 i += 1;
             }
             b'\\' => {
@@ -1152,8 +1236,10 @@ pub(crate) fn strip_basic_rtf(input: &str) -> String {
                     && bytes[i + 2].is_ascii_hexdigit()
                 {
                     let val = (hex_val(bytes[i + 1]) << 4) | hex_val(bytes[i + 2]);
-                    if skip_group_depth.is_none() && val >= 0x20 {
-                        out.push(val as char);
+                    if skip_group_depth.is_none() {
+                        if let Some(ch) = decode_windows_1254_byte(val) {
+                            out.push(ch);
+                        }
                     }
                     i += 3;
                 } else if next.is_ascii_alphabetic() {
@@ -1162,6 +1248,8 @@ pub(crate) fn strip_basic_rtf(input: &str) -> String {
                         i += 1;
                     }
                     let word = &input[word_start..i];
+                    let num_start = i;
+                    let mut num_opt: Option<i32> = None;
                     if i < bytes.len() && (bytes[i] == b'-' || bytes[i].is_ascii_digit()) {
                         if bytes[i] == b'-' {
                             i += 1;
@@ -1169,11 +1257,49 @@ pub(crate) fn strip_basic_rtf(input: &str) -> String {
                         while i < bytes.len() && bytes[i].is_ascii_digit() {
                             i += 1;
                         }
+                        num_opt = input[num_start..i].parse::<i32>().ok();
                     }
                     if i < bytes.len() && bytes[i] == b' ' {
                         i += 1;
                     }
-                    if skip_group_depth.is_none() {
+                    if word == "uc" {
+                        if let Some(n) = num_opt {
+                            if n >= 0 {
+                                uc_skip = (n as usize).min(8);
+                            }
+                        }
+                    } else if word == "u" {
+                        if let Some(n) = num_opt {
+                            let code_unit = if n < 0 {
+                                (n + 65_536) as u32
+                            } else {
+                                n as u32
+                            };
+                            if skip_group_depth.is_none() {
+                                if let Some(ch) = char::from_u32(code_unit) {
+                                    out.push(ch);
+                                }
+                            }
+                            // RTF `\uN` ardından gelen `\ucN` yedek karakterini atla
+                            for _ in 0..uc_skip {
+                                if i >= bytes.len() || bytes[i] == b'{' || bytes[i] == b'}' {
+                                    break;
+                                }
+                                if bytes[i] == b'\\'
+                                    && i + 3 < bytes.len()
+                                    && bytes[i + 1] == b'\''
+                                    && bytes[i + 2].is_ascii_hexdigit()
+                                    && bytes[i + 3].is_ascii_hexdigit()
+                                {
+                                    i += 4;
+                                } else if let Some(ch) = input[i..].chars().next() {
+                                    i += ch.len_utf8();
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                        }
+                    } else if skip_group_depth.is_none() {
                         if word == "par" || word == "line" {
                             out.push('\n');
                         } else if word == "tab" {

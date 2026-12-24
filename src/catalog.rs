@@ -856,7 +856,7 @@ fn read_inno_registry_info(id: AppId) -> Option<(PathBuf, Option<String>)> {
             }
             if let Some(dir_str) = loc {
                 let p = PathBuf::from(dir_str.trim_matches('"'));
-                if p.exists() {
+                if p.join(id.exe_name()).is_file() {
                     return Some((p, ver));
                 }
             }

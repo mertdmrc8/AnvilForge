@@ -164,7 +164,8 @@ impl ForgeSettings {
 
     pub fn load_from_path(path: &Path) -> Self {
         if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(parsed) = serde_json::from_str::<Self>(&raw) {
+            if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw) {
+                parsed.normalize_hidden_recent_files();
                 return parsed;
             }
             if !raw.trim().is_empty() {
@@ -228,9 +229,25 @@ impl ForgeSettings {
         }
     }
 
+    pub fn normalize_hidden_recent_files(&mut self) {
+        let mut seen = std::collections::HashSet::with_capacity(self.hidden_recent_files.len());
+        let mut normalized = Vec::with_capacity(self.hidden_recent_files.len());
+        for raw in self.hidden_recent_files.drain(..) {
+            let key = normalize_path_key(Path::new(&raw));
+            if !key.is_empty() && seen.insert(key.clone()) {
+                normalized.push(key);
+            }
+        }
+        self.hidden_recent_files = normalized;
+    }
+
     pub fn is_hidden_recent(&self, path: &Path) -> bool {
         let key = normalize_path_key(path);
-        self.hidden_recent_files.iter().any(|h| h == &key)
+        !key.is_empty()
+            && self
+                .hidden_recent_files
+                .iter()
+                .any(|h| normalize_path_key(Path::new(h)) == key)
     }
 
     pub fn hide_recent(&mut self, path: &Path) {
@@ -240,7 +257,11 @@ impl ForgeSettings {
         }
         self.pinned_files
             .retain(|p| normalize_path_key(Path::new(p)) != key);
-        if !self.hidden_recent_files.iter().any(|h| h == &key) {
+        if !self
+            .hidden_recent_files
+            .iter()
+            .any(|h| normalize_path_key(Path::new(h)) == key)
+        {
             self.hidden_recent_files.push(key);
         }
         self.save();
@@ -255,7 +276,11 @@ impl ForgeSettings {
             }
             self.pinned_files
                 .retain(|p| normalize_path_key(Path::new(p)) != key);
-            if !self.hidden_recent_files.iter().any(|h| h == &key) {
+            if !self
+                .hidden_recent_files
+                .iter()
+                .any(|h| normalize_path_key(Path::new(h)) == key)
+            {
                 self.hidden_recent_files.push(key);
                 count += 1;
             }
@@ -268,8 +293,12 @@ impl ForgeSettings {
 
     pub fn unhide_recent(&mut self, path: &Path) {
         let key = normalize_path_key(path);
+        if key.is_empty() {
+            return;
+        }
         let before = self.hidden_recent_files.len();
-        self.hidden_recent_files.retain(|h| h != &key);
+        self.hidden_recent_files
+            .retain(|h| normalize_path_key(Path::new(h)) != key);
         if self.hidden_recent_files.len() != before {
             self.save();
         }

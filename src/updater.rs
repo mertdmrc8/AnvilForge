@@ -7,11 +7,11 @@
 //!   durumu otomatik yeniler.
 
 use std::io::{BufWriter, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use semver::Version;
 
@@ -22,7 +22,92 @@ pub const FORGE_REPO: &str = "AnvilForge";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
+const MIN_INSTALLER_BYTES: u64 = 100_000;
+const STALE_INSTALLER_AGE: Duration = Duration::from_secs(600);
+const ALLOWED_INSTALLER_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
 static DL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn parse_https_host_and_path(url: &str) -> Result<(String, String), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Geçersiz güncelleme bağlantısı: boşluk veya kontrol karakteri içeremez.".to_string());
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| {
+            if trimmed.len() >= 8 && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
+                Some(&trimmed[8..])
+            } else {
+                None
+            }
+        })
+    else {
+        return Err("Güvenlik ihlali: güncelleme bağlantısı yalnızca HTTPS olabilir.".to_string());
+    };
+    let split_idx = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..split_idx];
+    let path_part = &rest[split_idx..];
+    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+        return Err("Güvenlik ihlali: güncelleme bağlantısında geçersiz alan adı yetkisi.".to_string());
+    }
+    let host = authority.to_ascii_lowercase();
+    if host.ends_with('.') || host.starts_with('.') {
+        return Err("Güvenlik ihlali: geçersiz alan adı biçimi.".to_string());
+    }
+    Ok((host, path_part.to_string()))
+}
+
+/// GitHub sürüm sayfası URL'sini HTTPS + `github.com/mertdmrc8/...` beyaz listesine göre doğrular.
+pub(crate) fn validate_release_page_url(url: &str) -> Result<String, String> {
+    let (host, path) = parse_https_host_and_path(url)?;
+    if host != "github.com" {
+        return Err(format!(
+            "Güvenlik ihlali: izin verilmeyen sürüm sayfası sunucusu reddedildi ('{}').",
+            host
+        ));
+    }
+    let expected_prefix = format!("/{}/", GITHUB_OWNER);
+    if !path
+        .get(..expected_prefix.len())
+        .map(|p| p.eq_ignore_ascii_case(&expected_prefix))
+        .unwrap_or(false)
+    {
+        return Err("Güvenlik ihlali: sürüm sayfası beklenen GitHub deposuna ait değil.".to_string());
+    }
+    Ok(url.trim().to_string())
+}
+
+/// Kurulum paketi indirme (ve yönlendirme sonrası son) URL'sini HTTPS + resmi GitHub indirme
+/// sunucuları beyaz listesine göre doğrular.
+pub(crate) fn validate_installer_download_url(url: &str) -> Result<String, String> {
+    let (host, path) = parse_https_host_and_path(url)?;
+    if !ALLOWED_INSTALLER_HOSTS.contains(&host.as_str()) {
+        return Err(format!(
+            "Güvenlik ihlali: izin verilmeyen indirme sunucusu reddedildi ('{}').",
+            host
+        ));
+    }
+    if host == "github.com" {
+        let expected_prefix = format!("/{}/", GITHUB_OWNER);
+        if !path
+            .get(..expected_prefix.len())
+            .map(|p| p.eq_ignore_ascii_case(&expected_prefix))
+            .unwrap_or(false)
+        {
+            return Err("Güvenlik ihlali: indirme bağlantısı beklenen GitHub deposuna ait değil.".to_string());
+        }
+    }
+    Ok(url.trim().to_string())
+}
 
 #[derive(Clone, Debug)]
 pub struct RepoRelease {
@@ -207,6 +292,42 @@ pub fn cleanup_old_binary() {
             let _ = std::fs::remove_file(old);
         }
     }
+    let dl_dir = std::env::temp_dir().join("AnvilForge_Downloads");
+    cleanup_stale_installers_in(&dl_dir, STALE_INSTALLER_AGE);
+}
+
+pub(crate) fn cleanup_stale_installers_in(dir: &Path, max_age: Duration) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = fname.to_ascii_lowercase();
+        if !(lower.contains("_setup_") && lower.ends_with(".exe")) {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .map(|age| age >= max_age)
+            .unwrap_or(false);
+        if is_stale && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Tek bir GitHub deposunun en son sürümünü kota sınırı olmadan sorgular.
@@ -232,7 +353,12 @@ pub fn fetch_latest_release(target: UpdateTarget) -> Result<Option<RepoRelease>,
         .set("Pragma", "no-cache")
         .call();
     let final_url = match resp {
-        Ok(r) => r.get_url().to_string(),
+        Ok(r) => {
+            if r.status() != 200 {
+                return Err(format!("Beklenmeyen HTTP yanıtı: {}", r.status()));
+            }
+            validate_release_page_url(r.get_url())?
+        }
         Err(ureq::Error::Status(404, _)) => return Ok(None),
         Err(e) => return Err(format!("Bağlantı hatası: {}", e)),
     };
@@ -262,14 +388,14 @@ pub fn fetch_latest_release(target: UpdateTarget) -> Result<Option<RepoRelease>,
         GITHUB_OWNER, repo, tag_name, setup_name
     );
 
-    // Yalnızca gerçek Inno Setup kurulum paketini otomatik indir-kur olarak işaretle;
-    // aksi durumda kullanıcıyı güvenle GitHub sürüm sayfasına yönlendir.
-    let (download_url, is_setup) =
-        if agent.head(&setup_url).set("User-Agent", &ua).call().is_ok() {
+    // Yalnızca gerçek Inno Setup kurulum paketini (ve yönlendirme sonrası güvenli GitHub hostunu)
+    // otomatik indir-kur olarak işaretle; aksi durumda kullanıcıyı güvenle GitHub sürüm sayfasına yönlendir.
+    let (download_url, is_setup) = match agent.head(&setup_url).set("User-Agent", &ua).call() {
+        Ok(r) if r.status() == 200 && validate_installer_download_url(r.get_url()).is_ok() => {
             (Some(setup_url), true)
-        } else {
-            (None, false)
-        };
+        }
+        _ => (None, false),
+    };
 
     Ok(Some(RepoRelease {
         version: parsed.to_string(),
@@ -303,27 +429,158 @@ pub fn check_all_releases_async(generation: u64, tx: Sender<ForgeBgEvent>, ctx: 
     targets.len()
 }
 
+/// Akıştan gelen veriyi PE `MZ` başlığı, boyut üst sınırı (`MAX_INSTALLER_BYTES`) ve
+/// `Content-Length` kesilme (truncation) denetimiyle doğrudan diske yazar.
+/// Herhangi bir doğrulama hatasında geçici dosyayı derhal siler.
+pub(crate) fn stream_verified_installer_to_file<R, F>(
+    reader: R,
+    content_len: Option<u64>,
+    min_bytes: u64,
+    out_path: &Path,
+    mut on_progress: F,
+) -> Result<u64, String>
+where
+    R: Read,
+    F: FnMut(u8),
+{
+    if let Some(expected) = content_len {
+        if expected == 0 {
+            return Err("İndirilen kurulum dosyası boş (Content-Length: 0).".to_string());
+        }
+        if expected > MAX_INSTALLER_BYTES {
+            return Err("Kurulum paketi maksimum boyut sınırını (256 MB) aşıyor.".to_string());
+        }
+    }
+
+    let stream_res = (|| -> Result<u64, String> {
+        let out_file = std::fs::File::create(out_path)
+            .map_err(|e| format!("Geçici dosya oluşturulamadı: {}", e))?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, out_file);
+        let mut capped_reader = reader.take(MAX_INSTALLER_BYTES + 1);
+        let mut buf = [0u8; 64 * 1024];
+        let mut total_written: u64 = 0;
+        let mut last_pct: u8 = 0;
+        let mut pe_header = [0u8; 2];
+        let mut pe_header_len = 0usize;
+        on_progress(0);
+
+        loop {
+            let n = capped_reader
+                .read(&mut buf)
+                .map_err(|e| format!("Akış okuma hatası: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            if pe_header_len < 2 {
+                let take_n = (2 - pe_header_len).min(n);
+                pe_header[pe_header_len..pe_header_len + take_n].copy_from_slice(&buf[..take_n]);
+                pe_header_len += take_n;
+                if pe_header_len == 2 && &pe_header != b"MZ" {
+                    return Err(
+                        "Güvenlik ihlali: indirilen dosya geçerli bir Windows kurulum paketi (PE/MZ) değil."
+                            .to_string(),
+                    );
+                }
+            }
+
+            total_written = total_written.saturating_add(n as u64);
+            if total_written > MAX_INSTALLER_BYTES {
+                return Err("İndirilen kurulum dosyası boyut sınırını aştı.".to_string());
+            }
+            writer
+                .write_all(&buf[..n])
+                .map_err(|e| format!("Geçici dosyaya yazma hatası: {}", e))?;
+
+            let pct: u8 = if let Some(total) = content_len {
+                ((total_written.saturating_mul(100)) / total).min(99) as u8
+            } else {
+                ((total_written / (128 * 1024)).min(95)) as u8
+            };
+            if pct >= last_pct.saturating_add(2) {
+                last_pct = pct;
+                on_progress(pct);
+            }
+        }
+
+        if pe_header_len < 2 || &pe_header != b"MZ" {
+            return Err(
+                "Güvenlik ihlali: indirilen dosya geçerli bir Windows kurulum paketi (PE/MZ) değil."
+                    .to_string(),
+            );
+        }
+
+        writer
+            .flush()
+            .map_err(|e| format!("Geçici dosya diske yazılamadı: {}", e))?;
+
+        if let Some(expected) = content_len {
+            if total_written != expected {
+                return Err(format!(
+                    "İndirme eksik tamamlandı (beklenen {} bayt, alınan {} bayt).",
+                    expected, total_written
+                ));
+            }
+        }
+        Ok(total_written)
+    })();
+
+    let total_written = match stream_res {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(out_path);
+            return Err(e);
+        }
+    };
+
+    if total_written < min_bytes || total_written > MAX_INSTALLER_BYTES {
+        let _ = std::fs::remove_file(out_path);
+        return Err("İndirilen kurulum dosyası boyut doğrulamasından geçemedi.".to_string());
+    }
+    on_progress(100);
+    Ok(total_written)
+}
+
 /// Kurulum paketini 64 KB sabit tamponla doğrudan diske akışlı olarak indirir (sıfır RAM sıçraması),
-/// canlı ilerleme yüzdesini bildirir ve hata/boyut ihlalinde yarım kalan dosyayı temizler.
+/// canlı ilerleme yüzdesini bildirir ve hata/boyut/PE/kesilme ihlalinde yarım kalan dosyayı temizler.
 fn download_installer_to_temp<F>(
     target: UpdateTarget,
     download_url: &str,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<PathBuf, String>
 where
     F: FnMut(u8),
 {
+    // İstek öncesi doğrulama: yalnızca https://github.com/mertdmrc8/... adresi kabul edilir
+    let clean_url = validate_release_page_url(download_url)?;
+
     let agent = build_https_agent()?;
     let resp = agent
-        .get(download_url)
+        .get(&clean_url)
         .set("User-Agent", &format!("AnvilForge/{}", CURRENT_VERSION))
         .call()
         .map_err(|e| format!("İndirme hatası: {}", e))?;
 
-    let content_len = resp
-        .header("Content-Length")
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&n| n > 0 && n <= MAX_INSTALLER_BYTES);
+    if resp.status() != 200 {
+        return Err(format!("İndirme sunucusu beklenmeyen HTTP kodu döndürdü: {}", resp.status()));
+    }
+    // Yönlendirme sonrası son URL doğrulaması (GitHub CDN/release-assets beyaz listesi)
+    let _final_url = validate_installer_download_url(resp.get_url())?;
+
+    let content_len = if let Some(cl_hdr) = resp.header("Content-Length") {
+        let parsed = cl_hdr
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "Sunucudan geçersiz Content-Length başlığı alındı.".to_string())?;
+        if parsed == 0 {
+            return Err("İndirilen kurulum dosyası boş (Content-Length: 0).".to_string());
+        }
+        if parsed > MAX_INSTALLER_BYTES {
+            return Err("Kurulum paketi maksimum boyut sınırını (256 MB) aşıyor.".to_string());
+        }
+        Some(parsed)
+    } else {
+        None
+    };
 
     let dir = std::env::temp_dir().join("AnvilForge_Downloads");
     std::fs::create_dir_all(&dir)
@@ -337,62 +594,13 @@ where
     );
     let out_path: PathBuf = dir.join(fname);
 
-    let stream_res = (|| -> Result<u64, String> {
-        let out_file = std::fs::File::create(&out_path)
-            .map_err(|e| format!("Geçici dosya oluşturulamadı: {}", e))?;
-        let mut writer = BufWriter::with_capacity(64 * 1024, out_file);
-        let mut reader = resp.into_reader().take(MAX_INSTALLER_BYTES + 1);
-        let mut buf = [0u8; 64 * 1024];
-        let mut total_written: u64 = 0;
-        let mut last_pct: u8 = 0;
-        on_progress(0);
-
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| format!("Akış okuma hatası: {}", e))?;
-            if n == 0 {
-                break;
-            }
-            total_written = total_written.saturating_add(n as u64);
-            if total_written > MAX_INSTALLER_BYTES {
-                return Err("İndirilen kurulum dosyası boyut sınırını aştı.".to_string());
-            }
-            writer
-                .write_all(&buf[..n])
-                .map_err(|e| format!("Geçici dosyaya yazma hatası: {}", e))?;
-
-            let pct: u8 = if let Some(total) = content_len {
-                ((total_written.saturating_mul(100)) / total).min(99) as u8
-            } else {
-                // Content-Length yoksa tahmini yumuşak ilerleme (en fazla %95)
-                ((total_written / (128 * 1024)).min(95)) as u8
-            };
-            if pct >= last_pct.saturating_add(2) {
-                last_pct = pct;
-                on_progress(pct);
-            }
-        }
-
-        writer
-            .flush()
-            .map_err(|e| format!("Geçici dosya diske yazılamadı: {}", e))?;
-        Ok(total_written)
-    })();
-
-    let total_written = match stream_res {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = std::fs::remove_file(&out_path);
-            return Err(e);
-        }
-    };
-
-    if total_written < 100_000 || total_written > MAX_INSTALLER_BYTES {
-        let _ = std::fs::remove_file(&out_path);
-        return Err("İndirilen kurulum dosyası boyut doğrulamasından geçemedi.".to_string());
-    }
-    on_progress(100);
+    stream_verified_installer_to_file(
+        resp.into_reader(),
+        content_len,
+        MIN_INSTALLER_BYTES,
+        &out_path,
+        on_progress,
+    )?;
     Ok(out_path)
 }
 

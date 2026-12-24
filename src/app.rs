@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::{
     Align2, Color32, ColorImage, CornerRadius, Frame, Id, Key, Margin, Order, Pos2, Rect, Sense,
@@ -18,8 +18,8 @@ use egui::{
 };
 
 use crate::bridge::{
-    clear_grid_bridge, is_anvilgrid_running, read_grid_bridge_summary, BridgeSessionState,
-    GridBridgeSummary,
+    clear_grid_bridge, is_anvilgrid_running, read_grid_bridge_if_changed, BridgeFileStamp,
+    BridgeSessionState, GridBridgeSummary,
 };
 use crate::catalog::{
     detect_installed_app, fuzzy_match_score, is_newer_version, launch_app, launch_app_with_args,
@@ -39,7 +39,10 @@ use crate::feedback::{
 };
 use crate::icons::{paint_icon, Icon};
 use crate::preview::{inspect_file_preview, FilePreviewInfo};
-use crate::profile_sync::{export_profile_zip, format_bytes_tr, import_profile_zip};
+use crate::profile_sync::{
+    export_profile_zip, format_bytes_tr, import_profile_zip_with_preserved,
+    PreservedForgeLocalSettings,
+};
 use crate::recent::{
     collect_recent_files, filter_recent_entries, filter_workspace_entries, folder_display_name,
     remove_recent_from_app_files, scan_all_pinned_folders, scan_supported_files_in_folder,
@@ -149,10 +152,13 @@ pub struct AnvilForgeApp {
     pub recent_search: String,
 
     pub active_workspace_folder: Option<PathBuf>,
+    pub workspace_folder_exists: bool,
     pub workspace_files: Vec<WorkspaceFileEntry>,
     pub workspace_search: String,
     pub workspace_app_filter: Option<AppId>,
     pub pinned_folder_index: Vec<WorkspaceFileEntry>,
+    pinned_folders_dirty: bool,
+    last_pinned_scan: Option<Instant>,
 
     pub forge_latest: Option<RepoRelease>,
     pub forge_busy: Option<String>,
@@ -170,6 +176,7 @@ pub struct AnvilForgeApp {
 
     pub grid_bridge: Option<GridBridgeSummary>,
     pub anvilgrid_running: bool,
+    bridge_file_stamp: Option<BridgeFileStamp>,
     last_bridge_poll: Instant,
     pub profile_sync_status: Option<(String, bool)>,
     pub default_apps_status: Option<(String, bool)>,
@@ -179,6 +186,10 @@ pub struct AnvilForgeApp {
     pub selected_preview_path: Option<PathBuf>,
     pub selected_preview_info: Option<FilePreviewInfo>,
     pub preview_drawer_open: bool,
+    preview_loading: bool,
+    preview_request_id: u64,
+    preview_tx: Sender<(u64, FilePreviewInfo)>,
+    preview_rx: Receiver<(u64, FilePreviewInfo)>,
 
     pub system_health: SystemHealthReport,
     pub cache_clean_status: Option<(String, bool)>,
@@ -197,6 +208,7 @@ pub struct AnvilForgeApp {
     pub allow_quit_from_tray: bool,
     pub hidden_in_tray: bool,
     pending_start_minimized: bool,
+    start_minimized_frames: u8,
 
     forge_tex: Option<TextureHandle>,
     app_textures: HashMap<AppId, TextureHandle>,
@@ -267,6 +279,7 @@ impl AnvilForgeApp {
 
         let (bg_tx, bg_rx) = mpsc::channel();
         let (tray_tx, tray_rx) = mpsc::channel();
+        let (preview_tx, preview_rx) = mpsc::channel();
         let tray_runtime = Arc::new(Mutex::new(TrayRuntimeState {
             tray_enabled: settings.minimize_to_tray,
             hidden_in_tray: false,
@@ -290,10 +303,13 @@ impl AnvilForgeApp {
             recent_filter: RecentFilter::All,
             recent_search: String::new(),
             active_workspace_folder: None,
+            workspace_folder_exists: false,
             workspace_files: Vec::new(),
             workspace_search: String::new(),
             workspace_app_filter: None,
             pinned_folder_index: Vec::new(),
+            pinned_folders_dirty: true,
+            last_pinned_scan: None,
             forge_latest: None,
             forge_busy: None,
             pending_release_checks: 0,
@@ -308,6 +324,7 @@ impl AnvilForgeApp {
             command_selected: 0,
             grid_bridge: None,
             anvilgrid_running: false,
+            bridge_file_stamp: None,
             last_bridge_poll: Instant::now(),
             profile_sync_status: None,
             default_apps_status: None,
@@ -316,6 +333,10 @@ impl AnvilForgeApp {
             selected_preview_path: None,
             selected_preview_info: None,
             preview_drawer_open: false,
+            preview_loading: false,
+            preview_request_id: 0,
+            preview_tx,
+            preview_rx,
             system_health: SystemHealthReport::default(),
             cache_clean_status: None,
             ram_mb: read_rss_mb(),
@@ -330,6 +351,7 @@ impl AnvilForgeApp {
             allow_quit_from_tray: false,
             hidden_in_tray: false,
             pending_start_minimized: start_minimized && !cfg!(test),
+            start_minimized_frames: 0,
             forge_tex: None,
             app_textures: HashMap::new(),
             last_icon_ppp: 0.0,
@@ -414,6 +436,7 @@ impl AnvilForgeApp {
                 ),
                 true,
             ));
+            self.active_workspace_folder = None;
             self.active_tab = NavTab::Apps;
             return;
         };
@@ -480,14 +503,28 @@ impl AnvilForgeApp {
     pub fn refresh_pinned_folders_index(&mut self) {
         self.pinned_folder_index =
             scan_all_pinned_folders(&self.settings.pinned_folders, MAX_PINNED_FOLDER_SCAN_FILES);
+        self.pinned_folders_dirty = false;
+        self.last_pinned_scan = Some(Instant::now());
         if let Some(ref folder) = self.active_workspace_folder {
             if self.settings.is_folder_pinned(folder) {
+                self.workspace_folder_exists = folder.is_dir();
                 self.workspace_files =
                     scan_supported_files_in_folder(folder, MAX_PINNED_FOLDER_SCAN_FILES);
             } else {
                 self.active_workspace_folder = None;
+                self.workspace_folder_exists = false;
                 self.workspace_files.clear();
             }
+        }
+    }
+
+    fn ensure_pinned_folders_index_fresh(&mut self) {
+        let stale = self
+            .last_pinned_scan
+            .map(|t| t.elapsed().as_secs() >= 30)
+            .unwrap_or(true);
+        if self.pinned_folders_dirty || stale {
+            self.refresh_pinned_folders_index();
         }
     }
 
@@ -523,6 +560,7 @@ impl AnvilForgeApp {
     }
 
     pub fn open_workspace_folder(&mut self, folder: PathBuf) {
+        self.workspace_folder_exists = folder.is_dir();
         self.workspace_files =
             scan_supported_files_in_folder(&folder, MAX_PINNED_FOLDER_SCAN_FILES);
         self.workspace_search.clear();
@@ -551,7 +589,8 @@ impl AnvilForgeApp {
         self.refresh_pinned_folders_index();
         self.system_health = collect_system_health(&self.apps);
         if !cfg!(test) {
-            self.grid_bridge = read_grid_bridge_summary();
+            self.bridge_file_stamp = None;
+            read_grid_bridge_if_changed(&mut self.bridge_file_stamp, &mut self.grid_bridge);
             self.anvilgrid_running = is_anvilgrid_running();
         }
         self.sync_tray_runtime_state();
@@ -570,6 +609,7 @@ impl AnvilForgeApp {
         match result {
             Ok(_) => {
                 self.grid_bridge = None;
+                self.bridge_file_stamp = None;
                 self.status_banner = Some((
                     "Ekosistem köprüsü anlık görüntüsü temizlendi.".to_string(),
                     false,
@@ -582,15 +622,39 @@ impl AnvilForgeApp {
     }
 
     pub fn select_file_for_preview(&mut self, path: PathBuf) {
+        self.preview_request_id = self.preview_request_id.wrapping_add(1);
         let info = inspect_file_preview(&path);
         self.selected_preview_path = Some(path);
         self.selected_preview_info = Some(info);
+        self.preview_loading = false;
         self.preview_drawer_open = true;
     }
 
+    pub fn select_file_for_preview_async(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if cfg!(test) {
+            self.select_file_for_preview(path);
+            return;
+        }
+        self.preview_request_id = self.preview_request_id.wrapping_add(1);
+        let req_id = self.preview_request_id;
+        self.selected_preview_path = Some(path.clone());
+        self.selected_preview_info = None;
+        self.preview_loading = true;
+        self.preview_drawer_open = true;
+        let tx = self.preview_tx.clone();
+        let ctx_c = ctx.clone();
+        std::thread::spawn(move || {
+            let info = inspect_file_preview(&path);
+            let _ = tx.send((req_id, info));
+            ctx_c.request_repaint();
+        });
+    }
+
     pub fn clear_file_preview(&mut self) {
+        self.preview_request_id = self.preview_request_id.wrapping_add(1);
         self.selected_preview_path = None;
         self.selected_preview_info = None;
+        self.preview_loading = false;
         self.preview_drawer_open = false;
     }
 
@@ -663,7 +727,7 @@ impl AnvilForgeApp {
 
     fn should_show_preview_drawer(&self) -> bool {
         self.preview_drawer_open
-            && self.selected_preview_info.is_some()
+            && (self.selected_preview_info.is_some() || self.preview_loading)
             && (self.active_workspace_folder.is_some()
                 || matches!(self.active_tab, NavTab::Recent | NavTab::Home))
     }
@@ -732,15 +796,17 @@ impl AnvilForgeApp {
             .add_filter("Anvil Profil Arşivi (*.anvilprofile.zip, *.zip)", &["zip"])
             .pick_file()
         {
-            let preserved_custom_paths = self.settings.custom_app_paths.clone();
-            match import_profile_zip(&path) {
+            let preserved = PreservedForgeLocalSettings {
+                custom_app_paths: self.settings.custom_app_paths.clone(),
+                start_with_windows: is_start_with_windows_enabled(),
+            };
+            match import_profile_zip_with_preserved(&path, Some(&preserved)) {
                 Ok(rep) => {
+                    // `AnvilForge/settings.json` 2. aşamada bellekte temizlendiği için güvenilmeyen
+                    // `custom_app_paths` diske hiç yazılmadan yerel değerlerle korundu.
                     let mut restored = ForgeSettings::load();
-                    // Arşivden gelen güvenilmeyen çalıştırılabilir dosya yollarını kabul etme;
-                    // yerel makinenin mevcut özel uygulama yollarını ve Windows başlangıç durumunu koru.
-                    restored.custom_app_paths = preserved_custom_paths;
-                    restored.start_with_windows = is_start_with_windows_enabled();
-                    restored.save();
+                    restored.custom_app_paths = preserved.custom_app_paths;
+                    restored.start_with_windows = preserved.start_with_windows;
                     self.settings = restored;
                     apply_forge_theme(ctx, self.settings.theme);
                     self.applied_theme = Some(self.settings.theme);
@@ -781,6 +847,7 @@ impl AnvilForgeApp {
         };
         match register_app_as_default(id, &exe_path) {
             Ok(ext_cnt) => {
+                self.system_health = collect_system_health(&self.apps);
                 let open_res = open_windows_default_apps_settings();
                 let msg = match open_res {
                     Ok(()) => format!(
@@ -839,6 +906,7 @@ impl AnvilForgeApp {
             self.status_banner = Some((err, true));
             return;
         }
+        self.system_health = collect_system_health(&self.apps);
         let open_res = open_windows_default_apps_settings();
         let msg = match (open_res, first_err) {
             (Ok(()), None) => format!(
@@ -953,6 +1021,7 @@ impl AnvilForgeApp {
                 ),
                 true,
             ));
+            self.active_workspace_folder = None;
             self.active_tab = NavTab::Apps;
             return;
         };
@@ -1003,6 +1072,20 @@ impl AnvilForgeApp {
             ));
             return;
         };
+        if !path.is_file() {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("dosya");
+            self.status_banner = Some((
+                format!(
+                    "Dosya bulunamadı: {} (Taşınmış veya silinmiş olabilir).",
+                    name
+                ),
+                true,
+            ));
+            return;
+        }
         self.settings.unhide_recent(path);
         self.launch_app_by_id(ctx, target_app, Some(path));
     }
@@ -1211,6 +1294,13 @@ impl AnvilForgeApp {
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
+        while let Ok((req_id, info)) = self.preview_rx.try_recv() {
+            if req_id == self.preview_request_id && self.preview_drawer_open {
+                self.selected_preview_info = Some(info);
+                self.preview_loading = false;
+            }
+        }
+
         let mut finished_batch = false;
         let mut launch_next_queued = false;
 
@@ -1401,13 +1491,28 @@ impl AnvilForgeApp {
 
     fn poll_tray(&mut self, ctx: &egui::Context) {
         if self.pending_start_minimized {
-            self.pending_start_minimized = false;
+            const MAX_DEFER_FRAMES: u8 = 60;
             if self.settings.minimize_to_tray {
-                self.hidden_in_tray = true;
-                self.sync_tray_runtime_state();
-                win_tray::hide_main_window();
-            } else {
+                // `eframe 0.31` 1. kare sonrasında `set_visible(true)` çağırdığı için
+                // gizlemeyi pencere gerçekten görünür (`IsWindowVisible != 0`) olana dek ertele.
+                if win_tray::try_hide_main_window_if_visible() {
+                    self.pending_start_minimized = false;
+                    self.hidden_in_tray = true;
+                    self.sync_tray_runtime_state();
+                } else if self.start_minimized_frames >= MAX_DEFER_FRAMES {
+                    self.pending_start_minimized = false;
+                } else {
+                    self.start_minimized_frames = self.start_minimized_frames.saturating_add(1);
+                    ctx.request_repaint_after(Duration::from_millis(33));
+                }
+            } else if win_tray::is_main_window_visible()
+                || self.start_minimized_frames >= MAX_DEFER_FRAMES
+            {
+                self.pending_start_minimized = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            } else {
+                self.start_minimized_frames = self.start_minimized_frames.saturating_add(1);
+                ctx.request_repaint_after(Duration::from_millis(33));
             }
         }
 
@@ -1536,7 +1641,7 @@ impl AnvilForgeApp {
             self.command_query.clear();
             self.command_selected = 0;
             if self.command_palette_open {
-                self.refresh_pinned_folders_index();
+                self.ensure_pinned_folders_index_fresh();
             }
         }
         if ctrl
@@ -1615,7 +1720,7 @@ impl AnvilForgeApp {
             self.last_ram_poll = Instant::now();
         }
         if !cfg!(test) && self.last_bridge_poll.elapsed().as_secs() >= 3 {
-            self.grid_bridge = read_grid_bridge_summary();
+            read_grid_bridge_if_changed(&mut self.bridge_file_stamp, &mut self.grid_bridge);
             self.anvilgrid_running = is_anvilgrid_running();
             self.last_bridge_poll = Instant::now();
         }
@@ -1860,7 +1965,7 @@ impl AnvilForgeApp {
                             self.command_palette_open = true;
                             self.command_query.clear();
                             self.command_selected = 0;
-                            self.refresh_pinned_folders_index();
+                            self.ensure_pinned_folders_index_fresh();
                         }
                     }
 
@@ -1944,7 +2049,7 @@ impl AnvilForgeApp {
                                 self.command_palette_open = true;
                                 self.command_query.clear();
                                 self.command_selected = 0;
-                                self.refresh_pinned_folders_index();
+                                self.ensure_pinned_folders_index_fresh();
                             }
                         }
 
@@ -2749,7 +2854,7 @@ impl AnvilForgeApp {
             1
         };
         let card_w = ((grid_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-        let card_h: f32 = if cols == 1 { 168.0 } else { 204.0 };
+        let card_h: f32 = if cols == 1 { 192.0 } else { 204.0 };
 
         let mut action_launch: Option<AppId> = None;
         let mut action_install: Option<UpdateTarget> = None;
@@ -3863,7 +3968,7 @@ impl AnvilForgeApp {
         if let Some(p) = open_target {
             self.open_file_routed(ctx, &p);
         } else if let Some(p) = preview_target {
-            self.select_file_for_preview(p);
+            self.select_file_for_preview_async(ctx, p);
         }
         if let Some(p) = pin_target {
             self.settings.toggle_pin(&p);
@@ -4866,7 +4971,7 @@ impl AnvilForgeApp {
     ) {
         let avail_w = ui.available_width().max(240.0);
         let folder_name = folder_display_name(folder);
-        let folder_exists = folder.is_dir();
+        let folder_exists = self.workspace_folder_exists;
         let mut do_unpin = false;
 
         ui.horizontal_wrapped(|ui| {
@@ -4885,6 +4990,7 @@ impl AnvilForgeApp {
                 pal.text_primary,
             );
             if fluent_secondary_btn(ui, pal, "Yenile", 74.0).clicked() {
+                self.workspace_folder_exists = folder.is_dir();
                 self.workspace_files =
                     scan_supported_files_in_folder(folder, MAX_PINNED_FOLDER_SCAN_FILES);
                 self.refresh_pinned_folders_index();
@@ -5241,7 +5347,7 @@ impl AnvilForgeApp {
         if let Some(p) = open_target {
             self.open_file_routed(ctx, &p);
         } else if let Some(p) = preview_target {
-            self.select_file_for_preview(p);
+            self.select_file_for_preview_async(ctx, p);
         }
         if let Some(p) = pin_target {
             self.settings.toggle_pin(&p);
@@ -5390,12 +5496,17 @@ impl AnvilForgeApp {
         let filtered = self.collect_palette_entries(&self.command_query);
         self.last_palette_item_count = filtered.len();
 
+        // Ok tuşları ve Enter'ı TextEdit çizilmeden önce tüket ki giriş alanına sızmasın.
+        let arrow_down = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown));
+        let arrow_up = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp));
+        let enter_pressed = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+
         let mut key_navigated = false;
         if !filtered.is_empty() {
-            if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
+            if arrow_down {
                 self.command_selected = (self.command_selected + 1) % filtered.len();
                 key_navigated = true;
-            } else if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
+            } else if arrow_up {
                 self.command_selected =
                     (self.command_selected + filtered.len() - 1) % filtered.len();
                 key_navigated = true;
@@ -5408,7 +5519,7 @@ impl AnvilForgeApp {
         let pointer_moved = ctx.input(|i| i.pointer.delta() != Vec2::ZERO);
 
         let mut exec: Option<PaletteAction> = None;
-        if ctx.input(|i| i.key_pressed(Key::Enter)) {
+        if enter_pressed {
             if let Some(entry) = filtered.get(self.command_selected) {
                 exec = Some(entry.action.clone());
             }
@@ -5460,14 +5571,33 @@ impl AnvilForgeApp {
                                 pal.accent_bright,
                             );
                             let input_w = (inner_w - 68.0).max(160.0);
+                            let input_id = Id::new("anvilforge_cmd_search_input");
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.command_query)
+                                    .id(input_id)
                                     .desired_width(input_w)
                                     .hint_text(
                                         "Uygulama, şablon, son dosya veya klasör dosyası ara...",
                                     ),
                             );
-                            resp.request_focus();
+                            if resp.changed() {
+                                self.command_selected = 0;
+                            }
+                            if !resp.has_focus() {
+                                resp.request_focus();
+                            } else {
+                                ctx.memory_mut(|m| {
+                                    m.set_focus_lock_filter(
+                                        input_id,
+                                        egui::EventFilter {
+                                            horizontal_arrows: true,
+                                            vertical_arrows: true,
+                                            tab: false,
+                                            escape: false,
+                                        },
+                                    );
+                                });
+                            }
                             paint_badge(ui, "ESC", pal.sidebar_bg, pal.text_muted);
                         });
 
@@ -5787,6 +5917,51 @@ impl AnvilForgeApp {
         compact: bool,
     ) {
         let Some(info) = self.selected_preview_info.clone() else {
+            if self.preview_loading {
+                let mut close_clicked = false;
+                ui.horizontal(|ui| {
+                    let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                    paint_icon(ui.painter(), ic_r.shrink(1.0), Icon::Preview, pal.accent_bright);
+                    ui.label(
+                        egui::RichText::new("Önizleme Paneli")
+                            .font(bold_font(12.5))
+                            .color(pal.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (cr, cresp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                        if cresp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter()
+                                .rect_filled(cr, CornerRadius::same(5), pal.btn_hover_bg);
+                        }
+                        paint_icon(ui.painter(), cr.shrink(5.5), Icon::Close, pal.text_muted);
+                        if cresp.on_hover_text("Önizlemeyi kapat (Esc)").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                if let Some(ref p) = self.selected_preview_path {
+                    let fname = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Dosya");
+                    ui.label(
+                        egui::RichText::new(fname)
+                            .font(bold_font(13.0))
+                            .color(pal.text_primary),
+                    );
+                    ui.add_space(4.0);
+                }
+                ui.label(
+                    egui::RichText::new("Dosya önizlemesi arka planda hazırlanıyor...")
+                        .font(regular_font(11.0))
+                        .color(pal.text_muted),
+                );
+                if close_clicked {
+                    self.clear_file_preview();
+                }
+            }
             return;
         };
 
@@ -5909,7 +6084,7 @@ impl AnvilForgeApp {
 
         // 4 Hızlı Eylem Düğmesi
         ui.add_space(10.0);
-        let file_exists = info.path.is_file();
+        let file_exists = info.file_exists;
         let mut act_open = false;
         let mut act_reveal = false;
         let mut act_convert = false;

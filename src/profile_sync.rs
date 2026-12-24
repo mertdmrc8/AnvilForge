@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+use crate::catalog::{normalize_path_key, AppId};
 use crate::settings::local_app_data_root;
 use crate::updater::CURRENT_VERSION;
 
@@ -64,6 +65,13 @@ pub struct ProfileSyncReport {
     pub files_count: usize,
     pub total_bytes: u64,
     pub archive_path: PathBuf,
+}
+
+/// Profil geri yükleme sırasında yerel makinede korunacak ve arşivden asla alınmayacak Forge alanları.
+#[derive(Clone, Debug, Default)]
+pub struct PreservedForgeLocalSettings {
+    pub custom_app_paths: HashMap<AppId, PathBuf>,
+    pub start_with_windows: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -390,8 +398,12 @@ pub fn export_profile_zip_from(
                 .map_err(|e| format!("Arşive yazılamadı ({}): {}", f.archive_path, e))?;
         }
 
-        zip.finish()
+        let finished = zip
+            .finish()
             .map_err(|e| format!("Arşiv sonlandırılamadı: {}", e))?;
+        finished
+            .sync_all()
+            .map_err(|e| format!("Arşiv diske eşitlenemedi: {}", e))?;
         Ok(())
     })();
 
@@ -518,12 +530,27 @@ fn verify_no_symlink_or_junction_under_root(
     Ok(())
 }
 
+fn write_temp_file_synced(tmp: &Path, data: &[u8]) -> Result<(), String> {
+    let mut f = File::create(tmp)
+        .map_err(|e| format!("Geçici geri yükleme dosyası oluşturulamadı: {}", e))?;
+    if let Err(e) = f.write_all(data).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(tmp);
+        return Err(format!("Geçici geri yükleme dosyası yazılamadı: {}", e));
+    }
+    Ok(())
+}
+
 fn replace_file_atomic(tmp: &Path, target: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
+        use std::time::Duration;
+
         const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
         const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        const ERROR_SHARING_VIOLATION: u32 = 32;
 
         #[link(name = "kernel32")]
         extern "system" {
@@ -532,6 +559,7 @@ fn replace_file_atomic(tmp: &Path, target: &Path) -> Result<(), String> {
                 lp_new_file_name: *const u16,
                 dw_flags: u32,
             ) -> i32;
+            fn GetLastError() -> u32;
         }
 
         let src: Vec<u16> = tmp
@@ -544,20 +572,31 @@ fn replace_file_atomic(tmp: &Path, target: &Path) -> Result<(), String> {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let ok = unsafe {
-            MoveFileExW(
-                src.as_ptr(),
-                dst.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok != 0 {
-            Ok(())
-        } else {
-            let err = std::io::Error::last_os_error();
-            let _ = fs::remove_file(tmp);
-            Err(err.to_string())
+
+        let mut last_err = 0u32;
+        for attempt in 0..4 {
+            let ok = unsafe {
+                MoveFileExW(
+                    src.as_ptr(),
+                    dst.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok != 0 {
+                return Ok(());
+            }
+            last_err = unsafe { GetLastError() };
+            if (last_err == ERROR_SHARING_VIOLATION || last_err == ERROR_ACCESS_DENIED)
+                && attempt < 3
+            {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            break;
         }
+
+        let _ = fs::remove_file(tmp);
+        Err(format!("Win32 MoveFileExW hata kodu: {}", last_err))
     }
     #[cfg(not(windows))]
     {
@@ -565,6 +604,125 @@ fn replace_file_atomic(tmp: &Path, target: &Path) -> Result<(), String> {
             let _ = fs::remove_file(tmp);
             e.to_string()
         })
+    }
+}
+
+fn is_forge_settings_entry(app_id: &str, rel_path: &Path) -> bool {
+    if !app_id.eq_ignore_ascii_case("AnvilForge") {
+        return false;
+    }
+    let mut comps = rel_path.components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(name)), None) => name.to_string_lossy().eq_ignore_ascii_case("settings.json"),
+        _ => false,
+    }
+}
+
+/// `AnvilForge/settings.json` içeriğini diske HİÇ yazmadan bellekte temizler:
+/// güvenilmeyen `custom_app_paths` ve `start_with_windows` alanlarını yerel değerlerle değiştirir.
+fn sanitize_forge_settings_json_in_memory(
+    raw_bytes: &[u8],
+    existing_target_path: &Path,
+    preserved: Option<&PreservedForgeLocalSettings>,
+) -> Result<Vec<u8>, String> {
+    let mut val: serde_json::Value = serde_json::from_slice(raw_bytes).map_err(|e| {
+        format!(
+            "Güvenlik/bütünlük ihlali: AnvilForge/settings.json ayrıştırılamadı: {}",
+            e
+        )
+    })?;
+    let Some(obj) = val.as_object_mut() else {
+        return Err(
+            "Güvenlik/bütünlük ihlali: AnvilForge/settings.json geçerli bir JSON nesnesi değil."
+                .to_string(),
+        );
+    };
+
+    if let Some(pres) = preserved {
+        let paths_val = serde_json::to_value(&pres.custom_app_paths)
+            .map_err(|e| format!("Yerel uygulama yolları serileştirilemedi: {}", e))?;
+        obj.insert("custom_app_paths".to_string(), paths_val);
+        obj.insert(
+            "start_with_windows".to_string(),
+            serde_json::Value::Bool(pres.start_with_windows),
+        );
+        return serde_json::to_vec_pretty(&val)
+            .map_err(|e| format!("AnvilForge/settings.json serileştirilemedi: {}", e));
+    }
+
+    // `preserved` verilmemişse bile arşivden gelen güvenilmeyen `custom_app_paths` /
+    // `start_with_windows` alanlarının diske yazılmasını kesinlikle engelle!
+    let has_sensitive_incoming =
+        obj.contains_key("custom_app_paths") || obj.contains_key("start_with_windows");
+    let local_existing = fs::read_to_string(existing_target_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned());
+    let local_custom_paths = local_existing
+        .as_ref()
+        .and_then(|m| m.get("custom_app_paths").cloned())
+        .filter(|v| v.is_object());
+    let local_autostart = local_existing
+        .as_ref()
+        .and_then(|m| m.get("start_with_windows").and_then(|v| v.as_bool()));
+
+    if has_sensitive_incoming || local_custom_paths.is_some() || local_autostart.is_some() {
+        obj.insert(
+            "custom_app_paths".to_string(),
+            local_custom_paths.unwrap_or_else(|| serde_json::json!({})),
+        );
+        obj.insert(
+            "start_with_windows".to_string(),
+            serde_json::Value::Bool(local_autostart.unwrap_or(false)),
+        );
+        return serde_json::to_vec_pretty(&val)
+            .map_err(|e| format!("AnvilForge/settings.json serileştirilemedi: {}", e));
+    }
+
+    Ok(raw_bytes.to_vec())
+}
+
+fn create_dir_all_tracked(dir: &Path, created_dirs: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let mut missing = Vec::new();
+    let mut cur = dir.to_path_buf();
+    while !cur.exists() {
+        missing.push(cur.clone());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent == cur || parent.as_os_str().is_empty() {
+            break;
+        }
+        cur = parent.to_path_buf();
+    }
+    for d in missing.into_iter().rev() {
+        fs::create_dir(&d)?;
+        created_dirs.push(d);
+    }
+    Ok(())
+}
+
+enum RollbackEntry {
+    RestoreFromBackup { target: PathBuf, backup: PathBuf },
+    RemoveCreatedFile { target: PathBuf },
+}
+
+fn rollback_stage3(applied: Vec<RollbackEntry>, created_dirs: Vec<PathBuf>) {
+    for entry in applied.into_iter().rev() {
+        match entry {
+            RollbackEntry::RestoreFromBackup { target, backup } => {
+                if replace_file_atomic(&backup, &target).is_err() {
+                    let _ = fs::copy(&backup, &target);
+                    let _ = fs::remove_file(&backup);
+                }
+            }
+            RollbackEntry::RemoveCreatedFile { target } => {
+                let _ = fs::remove_file(&target);
+            }
+        }
+    }
+    for d in created_dirs.into_iter().rev() {
+        let _ = fs::remove_dir(&d);
     }
 }
 
@@ -641,16 +799,36 @@ pub fn validate_archive_entry_path(raw_name: &str) -> Result<Option<(String, Pat
 }
 
 /// Sistem `%LOCALAPPDATA%` ve `%APPDATA%` köklerine `.anvilprofile.zip` arşivini güvenli biçimde geri yükler.
+#[allow(dead_code)]
 pub fn import_profile_zip(zip_path: &Path) -> Result<ProfileSyncReport, String> {
-    import_profile_zip_into(zip_path, &ProfileRoots::system())
+    import_profile_zip_with_preserved(zip_path, None)
+}
+
+/// Sistem `%LOCALAPPDATA%` ve `%APPDATA%` köklerine `.anvilprofile.zip` arşivini yerel
+/// `custom_app_paths` ve `start_with_windows` değerlerini bellek-içi koruyarak geri yükler.
+pub fn import_profile_zip_with_preserved(
+    zip_path: &Path,
+    preserved: Option<&PreservedForgeLocalSettings>,
+) -> Result<ProfileSyncReport, String> {
+    import_profile_zip_into_with_preserved(zip_path, &ProfileRoots::system(), preserved)
 }
 
 /// Bir `.anvilprofile.zip` arşivini tüm girdileri çift aşamalı yol geçişi, uzantı beyaz listesi,
-/// sembolik bağlantı ve bellek-içi boyut doğrulamasından geçirdikten sonra belirtilen `roots`
-/// kök klasörlerine güvenli ve atomik biçimde geri yükler.
+/// sembolik bağlantı, çakışma/önek kontrolü ve bellek-içi boyut doğrulamasından geçirdikten sonra
+/// belirtilen `roots` kök klasörlerine güvenli ve işlemsel (transactional) biçimde geri yükler.
+#[allow(dead_code)]
 pub fn import_profile_zip_into(
     zip_path: &Path,
     roots: &ProfileRoots,
+) -> Result<ProfileSyncReport, String> {
+    import_profile_zip_into_with_preserved(zip_path, roots, None)
+}
+
+/// Test edilebilir, yerel ayar korumalı ve tam işlemsel (rollback destekli) profil geri yükleyici.
+pub fn import_profile_zip_into_with_preserved(
+    zip_path: &Path,
+    roots: &ProfileRoots,
+    preserved: Option<&PreservedForgeLocalSettings>,
 ) -> Result<ProfileSyncReport, String> {
     let file = File::open(zip_path)
         .map_err(|e| format!("Profil arşivi açılamadı ({}): {}", zip_path.display(), e))?;
@@ -799,8 +977,9 @@ pub fn import_profile_zip_into(
     }
 
     // 2. Aşama (Bellek-içi Tam Doğrulama): Tek bir dosya bile diske yazmadan ÖNCE
-    // TÜM girdileri bellekte aç, gerçek sıkıştırma sonrası boyut sınırlarını ve
-    // hedef klasörlerdeki sembolik bağlantı / NTFS kavşaklarını doğrula!
+    // TÜM girdileri bellekte aç, gerçek sıkıştırma sonrası boyut sınırlarını, büyük/küçük harf
+    // duyarsız yinelenen hedef yolları, dosya/klasör önek çakışmalarını ve hedef klasörlerdeki
+    // sembolik bağlantı / NTFS kavşaklarını doğrula; `AnvilForge/settings.json` dosyasını bellekte temizle!
     struct VerifiedWrite {
         app_id: String,
         target_path: PathBuf,
@@ -809,6 +988,8 @@ pub fn import_profile_zip_into(
 
     let mut actual_total_bytes: u64 = 0;
     let mut verified_writes: Vec<VerifiedWrite> = Vec::with_capacity(staged.len());
+    let mut seen_target_keys: HashSet<String> = HashSet::with_capacity(staged.len());
+    let mut ancestor_dir_keys: HashSet<String> = HashSet::new();
 
     for item in &staged {
         let entry = archive
@@ -840,6 +1021,44 @@ pub fn import_profile_zip_into(
         verify_no_symlink_or_junction_under_root(&app_root, &item.rel_path)?;
         let target_path = app_root.join(&item.rel_path);
 
+        let target_key = normalize_path_key(&target_path);
+        if !seen_target_keys.insert(target_key.clone()) {
+            return Err(format!(
+                "Güvenlik ihlali: büyük/küçük harf duyarsız yinelenen hedef dosya yolu reddedildi ('{}').",
+                item.archive_key
+            ));
+        }
+        if ancestor_dir_keys.contains(&target_key) {
+            return Err(format!(
+                "Güvenlik ihlali: dosya ve klasör yolu çakışması içeren arşiv reddedildi ('{}').",
+                item.archive_key
+            ));
+        }
+        let mut cur_parent = target_path.parent();
+        while let Some(p) = cur_parent {
+            let p_key = normalize_path_key(p);
+            if seen_target_keys.contains(&p_key) {
+                return Err(format!(
+                    "Güvenlik ihlali: dosya ve klasör yolu çakışması içeren arşiv reddedildi ('{}').",
+                    item.archive_key
+                ));
+            }
+            ancestor_dir_keys.insert(p_key);
+            if p == app_root || p == target_base {
+                break;
+            }
+            cur_parent = p.parent();
+        }
+
+        if is_forge_settings_entry(&item.app_id, &item.rel_path) {
+            data = sanitize_forge_settings_json_in_memory(&data, &target_path, preserved)?;
+            if (data.len() as u64) > MAX_PROFILE_FILE_BYTES {
+                return Err(
+                    "Temizlenen AnvilForge/settings.json dosyası 4 MB sınırını aştı.".to_string(),
+                );
+            }
+        }
+
         verified_writes.push(VerifiedWrite {
             app_id: item.app_id.clone(),
             target_path,
@@ -847,34 +1066,107 @@ pub fn import_profile_zip_into(
         });
     }
 
-    // 3. Aşama: Tüm girdiler doğrulandıktan sonra hedeflere atomik olarak yaz
+    // 3. Aşama (İşlemsel / Transactional Yazma): Her mevcut hedefi önce kardeş `.restore.bak`
+    // dosyasına yedekle, temp dosyaya `sync_all()` + `MoveFileExW` ile atomik yaz; herhangi bir
+    // adım başarısız olursa tüm değişiklikleri geri al ve geçici/yedek dosyaları temizle!
     let mut apps_set: BTreeSet<String> = BTreeSet::new();
+    let mut applied: Vec<RollbackEntry> = Vec::with_capacity(verified_writes.len());
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+    let pid = std::process::id();
+
     for (write_idx, vw) in verified_writes.iter().enumerate() {
         if let Some(parent) = vw.target_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Klasör oluşturulamadı ({}): {}", parent.display(), e))?;
+            if let Err(e) = create_dir_all_tracked(parent, &mut created_dirs) {
+                rollback_stage3(applied, created_dirs);
+                return Err(format!(
+                    "Klasör oluşturulamadı ({}): {}",
+                    parent.display(),
+                    e
+                ));
+            }
         }
+
         let fname = vw
             .target_path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("profile");
-        let tmp = vw.target_path.with_file_name(format!(
-            "{}.restore.tmp.{}.{}",
-            fname,
-            std::process::id(),
-            write_idx
-        ));
-        fs::write(&tmp, &vw.data)
-            .map_err(|e| format!("Geçici geri yükleme dosyası yazılamadı: {}", e))?;
+        let tmp = vw
+            .target_path
+            .with_file_name(format!("{}.restore.tmp.{}.{}", fname, pid, write_idx));
+
+        let backup_opt = match fs::symlink_metadata(&vw.target_path) {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    rollback_stage3(applied, created_dirs);
+                    return Err(format!(
+                        "Ayar dosyası geri yüklenemedi ({}): hedef konumda bir klasör veya özel dosya var.",
+                        vw.target_path.display()
+                    ));
+                }
+                let bak = vw
+                    .target_path
+                    .with_file_name(format!("{}.restore.bak.{}.{}", fname, pid, write_idx));
+                if let Err(e) = fs::copy(&vw.target_path, &bak) {
+                    let _ = fs::remove_file(&bak);
+                    rollback_stage3(applied, created_dirs);
+                    return Err(format!(
+                        "Mevcut ayar dosyası yedeklenemedi ({}): {}",
+                        vw.target_path.display(),
+                        e
+                    ));
+                }
+                Some(bak)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                rollback_stage3(applied, created_dirs);
+                return Err(format!(
+                    "Hedef dosya durumu okunamadı ({}): {}",
+                    vw.target_path.display(),
+                    e
+                ));
+            }
+        };
+
+        if let Err(e) = write_temp_file_synced(&tmp, &vw.data) {
+            if let Some(ref bak) = backup_opt {
+                let _ = fs::remove_file(bak);
+            }
+            rollback_stage3(applied, created_dirs);
+            return Err(e);
+        }
+
         if let Err(e) = replace_file_atomic(&tmp, &vw.target_path) {
+            if let Some(ref bak) = backup_opt {
+                let _ = fs::remove_file(bak);
+            }
+            rollback_stage3(applied, created_dirs);
             return Err(format!(
                 "Ayar dosyası geri yüklenemedi ({}): {}",
                 vw.target_path.display(),
                 e
             ));
         }
+
+        if let Some(bak) = backup_opt {
+            applied.push(RollbackEntry::RestoreFromBackup {
+                target: vw.target_path.clone(),
+                backup: bak,
+            });
+        } else {
+            applied.push(RollbackEntry::RemoveCreatedFile {
+                target: vw.target_path.clone(),
+            });
+        }
         apps_set.insert(vw.app_id.clone());
+    }
+
+    // Tüm yazmalar başarıyla tamamlandı: artık geri alma yedeklerini güvenle temizle.
+    for entry in applied {
+        if let RollbackEntry::RestoreFromBackup { backup, .. } = entry {
+            let _ = fs::remove_file(&backup);
+        }
     }
 
     Ok(ProfileSyncReport {

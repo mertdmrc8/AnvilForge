@@ -275,6 +275,10 @@ pub fn filter_recent_entries<'a>(
 
 /// Sabitlenen klasörler için taranan maksimum desteklenen dosya sınırı (düşük RAM ve anlık arama).
 pub const MAX_PINNED_FOLDER_SCAN_FILES: usize = 200;
+/// Büyük klasörlerde arayüz donmasını engellemek için BFS boyunca ziyaret edilen maksimum girdi sayısı.
+pub const MAX_VISITED_ENTRIES: usize = 4_000;
+/// Büyük klasörlerde BFS kuyruğuna alınabilecek maksimum alt klasör sayısı.
+pub const MAX_SUBDIRS: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceFileEntry {
@@ -319,18 +323,30 @@ fn should_skip_subdir(name: &str) -> bool {
 }
 
 /// Sabitlenen bir klasördeki desteklenen belgeleri/tabloları/PDF'leri sığ BFS (derinlik <= 2) ile tarar.
-/// Maksimum `max_files` sınırına ulaşınca durarak anlık yanıt ve düşük RAM garanti eder.
+/// Maksimum `max_files`, `MAX_VISITED_ENTRIES` ve `MAX_SUBDIRS` sınırlarına ulaşınca durarak anlık yanıt
+/// ve düşük RAM garanti eder.
 pub fn scan_supported_files_in_folder(folder: &Path, max_files: usize) -> Vec<WorkspaceFileEntry> {
-    if max_files == 0 || !folder.is_dir() {
+    scan_supported_files_in_folder_with_caps(folder, max_files, MAX_VISITED_ENTRIES, MAX_SUBDIRS)
+}
+
+pub(crate) fn scan_supported_files_in_folder_with_caps(
+    folder: &Path,
+    max_files: usize,
+    max_visited_entries: usize,
+    max_subdirs: usize,
+) -> Vec<WorkspaceFileEntry> {
+    if max_files == 0 || max_visited_entries == 0 || !folder.is_dir() {
         return Vec::new();
     }
     let root_name = folder_display_name(folder);
     let mut out: Vec<WorkspaceFileEntry> = Vec::new();
     let mut queue: std::collections::VecDeque<(PathBuf, usize)> = std::collections::VecDeque::new();
     queue.push_back((folder.to_path_buf(), 0));
+    let mut visited_entries: usize = 0;
+    let mut queued_subdirs: usize = 0;
 
     while let Some((dir, depth)) = queue.pop_front() {
-        if out.len() >= max_files {
+        if out.len() >= max_files || visited_entries >= max_visited_entries {
             break;
         }
         let Ok(read_dir) = fs::read_dir(&dir) else {
@@ -338,19 +354,24 @@ pub fn scan_supported_files_in_folder(folder: &Path, max_files: usize) -> Vec<Wo
         };
         let mut subdirs: Vec<PathBuf> = Vec::new();
         for entry in read_dir.flatten() {
-            if out.len() >= max_files {
+            if out.len() >= max_files || visited_entries >= max_visited_entries {
                 break;
             }
+            visited_entries += 1;
             let path = entry.path();
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
+            if ft.is_symlink() {
+                continue;
+            }
             if ft.is_dir() {
-                if depth < 2 {
+                if depth < 2 && queued_subdirs < max_subdirs {
                     let dname = entry.file_name();
                     let dname_str = dname.to_string_lossy();
                     if !should_skip_subdir(&dname_str) {
                         subdirs.push(path);
+                        queued_subdirs += 1;
                     }
                 }
                 continue;

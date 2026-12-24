@@ -14,30 +14,39 @@ use crate::catalog::{
     QuickTemplate,
 };
 use crate::default_apps::{
-    default_app_registry_entries, default_extensions_for_app, prog_id_for_ext,
+    default_app_registry_entries, default_extensions_for_app, normalize_registry_exe_path,
+    prog_id_for_ext,
 };
 use crate::diagnostics::{
     clean_cache_in, compute_app_footprints_with_forge, default_cleanable_targets,
-    scan_cleanable_cache_in, startup_registry_entry, AUTOSTART_RUN_SUBKEY, AUTOSTART_VALUE_NAME,
+    parse_autostart_exe_path, scan_cleanable_cache_in, startup_registry_entry,
+    validated_startup_registry_entry, AUTOSTART_RUN_SUBKEY, AUTOSTART_VALUE_NAME,
 };
 use crate::feedback::{
     build_feedback_markdown, build_github_issue_url, detect_os_label, FeedbackCategory,
     FeedbackDraft, FeedbackTargetApp,
 };
 use crate::preview::{
-    extract_pdf_pages_count, extract_pdf_title, inspect_file_preview, strip_basic_rtf,
+    decode_xml_entities, extract_pdf_pages_count, extract_pdf_title, inspect_file_preview,
+    strip_basic_rtf,
 };
 use crate::profile_sync::{
-    export_profile_zip_from, import_profile_zip_into, validate_archive_entry_path, ProfileManifest,
-    ProfileRoots, MAX_PROFILE_FILE_BYTES, PROFILE_FORMAT_VERSION,
+    export_profile_zip_from, import_profile_zip_into, import_profile_zip_into_with_preserved,
+    validate_archive_entry_path, PreservedForgeLocalSettings, ProfileManifest, ProfileRoots,
+    MAX_PROFILE_FILE_BYTES, PROFILE_FORMAT_VERSION,
 };
 use crate::recent::{
     collect_recent_files_from_sources, filter_recent_entries, remove_recent_from_sources,
-    scan_supported_files_in_folder, RecentFileEntry, RecentFilter, MAX_PINNED_FOLDER_SCAN_FILES,
+    scan_supported_files_in_folder, scan_supported_files_in_folder_with_caps, RecentFileEntry,
+    RecentFilter, MAX_PINNED_FOLDER_SCAN_FILES,
 };
 use crate::settings::{patch_theme_in_json_file, ForgeSettings};
 use crate::theme::{ForgePalette, ThemeMode};
-use crate::updater::{BatchItemState, ForgeBgEvent, UpdateTarget};
+use crate::updater::{
+    cleanup_stale_installers_in, stream_verified_installer_to_file,
+    validate_installer_download_url, validate_release_page_url, BatchItemState, ForgeBgEvent,
+    UpdateTarget,
+};
 
 fn run_frame(app: &mut AnvilForgeApp, ctx: &egui::Context, size: Vec2, events: Vec<Event>) {
     let input = RawInput {
@@ -1829,7 +1838,7 @@ fn test_v170_file_preview_diagnostics_cache_clean_and_autostart() {
 
 #[test]
 fn test_v180_bridge_live_vs_previous_session_preview_and_clear() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.3");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.4");
 
     let forbidden = [
         "anvil office suite",
@@ -2066,7 +2075,7 @@ fn test_v182_round5_security_utf8_pdf_cache_and_shortcuts() {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.3");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.4");
 
     let tmp = tempfile::tempdir().unwrap();
 
@@ -2502,7 +2511,7 @@ fn test_v182_round5_security_utf8_pdf_cache_and_shortcuts() {
 
 #[test]
 fn test_v183_round6_path_key_atomic_corrupt_bak_and_encoded_url_cap() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.3");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.4");
 
     // ---------------------------------------------------------------------
     // 1. P1 #3: Windows NTFS değişmez `normalize_path_key`
@@ -2648,4 +2657,504 @@ fn test_v183_round6_path_key_atomic_corrupt_bak_and_encoded_url_cap() {
         corrupt_payload,
         "Yedek dosyası orijinal bozuk içeriği aynen korumalı!"
     );
+}
+
+#[test]
+fn test_v184_round7_transactional_restore_updater_security_and_previews() {
+    use std::collections::HashMap;
+    use std::io::Write;
+    use std::time::Duration;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.4");
+    let tmp = tempfile::tempdir().unwrap();
+
+    // ---------------------------------------------------------------------
+    // 1. [P0 #1] Transactional `.anvilprofile.zip` rollback + in-memory
+    //    `custom_app_paths` sanitization + duplicate & prefix conflict rejection
+    // ---------------------------------------------------------------------
+    // 1a. Case-insensitive duplicate target paths rejected in Stage 2
+    {
+        let dup_zip = tmp.path().join("dup_case.zip");
+        {
+            let f = std::fs::File::create(&dup_zip).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("AnvilForge/Settings.json", opts).unwrap();
+            zw.write_all(br#"{"theme":"Dark"}"#).unwrap();
+            zw.start_file("AnvilForge/settings.json", opts).unwrap();
+            zw.write_all(br#"{"theme":"Light"}"#).unwrap();
+            zw.finish().unwrap();
+        }
+        let dst = tmp.path().join("dup_dst");
+        let roots = ProfileRoots::new(dst.clone(), None);
+        assert!(
+            import_profile_zip_into(&dup_zip, &roots).is_err(),
+            "Büyük/küçük harf duyarsız yinelenen hedef yol reddedilmeli!"
+        );
+        assert!(!dst.exists(), "Reddedilen arşiv diskte hiçbir klasör/dosya oluşturmamalı!");
+    }
+
+    // 1b. Path-prefix conflict rejected in Stage 2 (both file-before-child and child-before-file)
+    for (label, first, second) in [
+        ("file_then_child", "AnvilForge/settings.json", "AnvilForge/settings.json/child.json"),
+        ("child_then_file", "AnvilForge/settings.json/child.json", "AnvilForge/settings.json"),
+    ] {
+        let pfx_zip = tmp.path().join(format!("prefix_{}.zip", label));
+        {
+            let f = std::fs::File::create(&pfx_zip).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file(first, opts).unwrap();
+            zw.write_all(br#"{"theme":"Dark"}"#).unwrap();
+            zw.start_file(second, opts).unwrap();
+            zw.write_all(br#"{"theme":"Light"}"#).unwrap();
+            zw.finish().unwrap();
+        }
+        let dst = tmp.path().join(format!("prefix_dst_{}", label));
+        let roots = ProfileRoots::new(dst.clone(), None);
+        assert!(
+            import_profile_zip_into(&pfx_zip, &roots).is_err(),
+            "Dosya/klasör önek çakışması ({}) reddedilmeli!",
+            label
+        );
+        assert!(!dst.exists());
+    }
+
+    // 1c. In-memory `custom_app_paths` & `start_with_windows` sanitization during Stage 2
+    {
+        let untrusted_zip = tmp.path().join("untrusted_paths.zip");
+        {
+            let f = std::fs::File::create(&untrusted_zip).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("AnvilForge/settings.json", opts).unwrap();
+            zw.write_all(
+                serde_json::json!({
+                    "theme": "Midnight",
+                    "start_with_windows": true,
+                    "custom_app_paths": {
+                        "AnvilGrid": r"C:\Evil\calc.exe"
+                    }
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let dst_local = tmp.path().join("sanitized_local");
+        let roots = ProfileRoots::new(dst_local.clone(), None);
+        let mut local_paths = HashMap::new();
+        local_paths.insert(AppId::AnvilGrid, PathBuf::from(r"C:\Trusted\AnvilGrid.exe"));
+        let preserved = PreservedForgeLocalSettings {
+            custom_app_paths: local_paths.clone(),
+            start_with_windows: false,
+        };
+        import_profile_zip_into_with_preserved(&untrusted_zip, &roots, Some(&preserved)).unwrap();
+        let written = std::fs::read_to_string(dst_local.join("AnvilForge").join("settings.json"))
+            .unwrap();
+        assert!(
+            !written.contains("calc.exe"),
+            "Güvenilmeyen custom_app_paths diske asla yazılmamalı: {}",
+            written
+        );
+        let parsed: ForgeSettings = serde_json::from_str(&written).unwrap();
+        assert_eq!(parsed.theme, ThemeMode::Midnight);
+        assert_eq!(parsed.custom_app_paths, local_paths);
+        assert!(!parsed.start_with_windows);
+
+        // Even with preserved == None, untrusted custom_app_paths must be stripped in memory!
+        let dst_none = tmp.path().join("sanitized_none");
+        let roots_none = ProfileRoots::new(dst_none.clone(), None);
+        import_profile_zip_into(&untrusted_zip, &roots_none).unwrap();
+        let written_none =
+            std::fs::read_to_string(dst_none.join("AnvilForge").join("settings.json")).unwrap();
+        assert!(!written_none.contains("calc.exe"));
+        let parsed_none: ForgeSettings = serde_json::from_str(&written_none).unwrap();
+        assert!(parsed_none.custom_app_paths.is_empty());
+        assert!(!parsed_none.start_with_windows);
+    }
+
+    // 1d. Transactional Stage 3 rollback: file #1 newly created, file #2 overwrites existing,
+    //     file #3 collides with an existing directory -> rollback restores file #2, removes file #1,
+    //     and leaves ZERO `.restore.tmp.*` / `.restore.bak.*` files behind!
+    {
+        let tx_zip = tmp.path().join("tx_rollback.zip");
+        {
+            let f = std::fs::File::create(&tx_zip).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("AnvilWrite/new_file.json", opts).unwrap();
+            zw.write_all(br#"{"created":true}"#).unwrap();
+            zw.start_file("AnvilForge/settings.json", opts).unwrap();
+            zw.write_all(br#"{"theme":"Midnight"}"#).unwrap();
+            zw.start_file("AnvilGrid/settings.json", opts).unwrap();
+            zw.write_all(br#"{"theme":"Midnight"}"#).unwrap();
+            zw.finish().unwrap();
+        }
+        let tx_root = tmp.path().join("tx_root");
+        let orig_forge = tx_root.join("AnvilForge").join("settings.json");
+        std::fs::create_dir_all(orig_forge.parent().unwrap()).unwrap();
+        std::fs::write(&orig_forge, r#"{"theme":"Light","orig":true}"#).unwrap();
+        // Blocking directory at file #3's target path forces Stage 3 failure after #1 & #2 succeed
+        let blocking_dir = tx_root.join("AnvilGrid").join("settings.json");
+        std::fs::create_dir_all(&blocking_dir).unwrap();
+
+        let roots = ProfileRoots::new(tx_root.clone(), None);
+        assert!(
+            import_profile_zip_into(&tx_zip, &roots).is_err(),
+            "Stage 3 hatası Err dönmeli!"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&orig_forge).unwrap(),
+            r#"{"theme":"Light","orig":true}"#,
+            "Stage 3 rollback mevcut AnvilForge/settings.json dosyasını birebir geri almalı!"
+        );
+        assert!(
+            !tx_root.join("AnvilWrite").join("new_file.json").exists(),
+            "Stage 3 rollback yeni oluşturulan dosyayı silmeli!"
+        );
+        for app_dir in ["AnvilForge", "AnvilGrid", "AnvilWrite"] {
+            let p = tx_root.join(app_dir);
+            if p.is_dir() {
+                for entry in std::fs::read_dir(&p).unwrap().flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    assert!(
+                        !name.contains(".restore.tmp.") && !name.contains(".restore.bak."),
+                        "Rollback sonrası artık temp/bak dosyası kalmamalı: {}",
+                        name
+                    );
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 2. [P0 #2] Updater HTTPS Host Allowlist, PE `MZ` Header & Truncation Check
+    // ---------------------------------------------------------------------
+    assert!(validate_release_page_url("https://github.com/mertdmrc8/AnvilForge/releases/tag/v1.8.4").is_ok());
+    assert!(validate_release_page_url("http://github.com/mertdmrc8/AnvilForge/releases").is_err());
+    assert!(validate_release_page_url("https://github.com/otheruser/AnvilForge/releases").is_err());
+    assert!(validate_release_page_url("https://github.com@evil.com/mertdmrc8/AnvilForge").is_err());
+    assert!(validate_release_page_url("https://github.com.evil.com/mertdmrc8/AnvilForge").is_err());
+    assert!(validate_release_page_url("https://github.com:8443/mertdmrc8/AnvilForge").is_err());
+
+    for ok_dl in [
+        "https://github.com/mertdmrc8/AnvilForge/releases/download/v1.8.4/AnvilForge-Setup-v1.8.4.exe",
+        "https://objects.githubusercontent.com/github-production-release-asset-2e65be/abc",
+        "https://release-assets.githubusercontent.com/github-production-release-asset/xyz",
+        "https://github-releases.githubusercontent.com/123/setup.exe",
+    ] {
+        assert!(
+            validate_installer_download_url(ok_dl).is_ok(),
+            "İzinli GitHub indirme URL'si kabul edilmeli: {}",
+            ok_dl
+        );
+    }
+    for bad_dl in [
+        "http://objects.githubusercontent.com/file.exe",
+        "https://evil.example.com/setup.exe",
+        "https://objects.githubusercontent.com.evil.com/setup.exe",
+        "https://github.com/attacker/AnvilForge/releases/download/v9/setup.exe",
+        "https://release-assets.githubusercontent.com@evil.com/setup.exe",
+    ] {
+        assert!(
+            validate_installer_download_url(bad_dl).is_err(),
+            "Güvensiz indirme URL'si reddedilmeli: {}",
+            bad_dl
+        );
+    }
+
+    // PE MZ header check + Content-Length overflow + truncation check
+    let dl_non_pe = tmp.path().join("bad_html.exe");
+    assert!(
+        stream_verified_installer_to_file(
+            &b"<!DOCTYPE html><html>404</html>"[..],
+            Some(31),
+            16,
+            &dl_non_pe,
+            |_| {}
+        )
+        .is_err(),
+        "MZ başlığı olmayan akış reddedilmeli!"
+    );
+    assert!(!dl_non_pe.exists(), "Başarısız PE doğrulamasında geçici dosya silinmeli!");
+
+    let dl_oversize = tmp.path().join("oversize.exe");
+    assert!(
+        stream_verified_installer_to_file(
+            &b"MZpayload"[..],
+            Some(300 * 1024 * 1024),
+            4,
+            &dl_oversize,
+            |_| {}
+        )
+        .is_err(),
+        "256 MB üstü Content-Length indirmeye başlamadan reddedilmeli!"
+    );
+    assert!(!dl_oversize.exists());
+
+    let dl_trunc = tmp.path().join("truncated.exe");
+    assert!(
+        stream_verified_installer_to_file(&b"MZ12345678"[..], Some(50), 4, &dl_trunc, |_| {})
+            .is_err(),
+        "Eksik (truncated) indirme reddedilmeli!"
+    );
+    assert!(!dl_trunc.exists(), "Kesilen indirmede yarım dosya silinmeli!");
+
+    let dl_good = tmp.path().join("valid_pe.exe");
+    let valid_payload = b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00valid_setup_bytes";
+    let written_sz = stream_verified_installer_to_file(
+        &valid_payload[..],
+        Some(valid_payload.len() as u64),
+        16,
+        &dl_good,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(written_sz, valid_payload.len() as u64);
+    assert!(dl_good.is_file());
+
+    // ---------------------------------------------------------------------
+    // 3. [P1 #3 & P2 #10] Startup & Default Apps Path Normalization / Validation
+    // ---------------------------------------------------------------------
+    let verbatim_exe = Path::new(r"\\?\C:/Program Files/AnvilForge/AnvilForge.exe");
+    let norm = normalize_registry_exe_path(verbatim_exe).unwrap();
+    assert_eq!(norm, r"C:\Program Files\AnvilForge\AnvilForge.exe");
+    assert!(normalize_registry_exe_path(Path::new("C:\\Bad\"Quote\\app.exe")).is_err());
+    assert!(normalize_registry_exe_path(Path::new("C:\\Bad\nCtrl\\app.exe")).is_err());
+
+    let autostart = startup_registry_entry(verbatim_exe);
+    assert_eq!(
+        autostart.value_data,
+        "\"C:\\Program Files\\AnvilForge\\AnvilForge.exe\" --minimized"
+    );
+    assert!(validated_startup_registry_entry(Path::new("C:\\Bad\"Path\\app.exe")).is_err());
+    assert_eq!(
+        parse_autostart_exe_path(&autostart.value_data),
+        Some(PathBuf::from(r"C:\Program Files\AnvilForge\AnvilForge.exe"))
+    );
+
+    // ---------------------------------------------------------------------
+    // 4. [P1 #4] Pre-v1.8.3 Lowercase `hidden_recent_files` Matching & Migration
+    // ---------------------------------------------------------------------
+    let legacy_cfg = tmp.path().join("legacy_hidden_settings.json");
+    std::fs::write(
+        &legacy_cfg,
+        serde_json::json!({
+            "theme": "Dark",
+            "hidden_recent_files": [
+                "c:/users/tester/belgeler/rapor.xlsx",
+                "C:\\Users\\Tester\\Belgeler\\Rapor.xlsx"
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut loaded_cfg = ForgeSettings::load_from_path(&legacy_cfg);
+    assert_eq!(
+        loaded_cfg.hidden_recent_files.len(),
+        1,
+        "Yükleme sırasında yinelenen eski gizli yollar tekilleştirilmeli!"
+    );
+    let target_file = Path::new(r"C:\Users\Tester\Belgeler\Rapor.xlsx");
+    assert!(
+        loaded_cfg.is_hidden_recent(target_file),
+        "Ön-v1.8.3 küçük harfli hidden_recent_files kaydı dosyayı gizlemeye devam etmeli!"
+    );
+    loaded_cfg.unhide_recent(target_file);
+    assert!(!loaded_cfg.is_hidden_recent(target_file));
+
+    // Even un-normalized in-memory legacy vector must match case-insensitively
+    let mut mem_cfg = ForgeSettings::default();
+    mem_cfg
+        .hidden_recent_files
+        .push("c:\\legacy\\dosya.docx".to_string());
+    assert!(mem_cfg.is_hidden_recent(Path::new(r"C:\LEGACY\DOSYA.DOCX")));
+    mem_cfg.hide_recent(Path::new(r"C:\LEGACY\DOSYA.DOCX"));
+    assert_eq!(mem_cfg.hidden_recent_files.len(), 1);
+    mem_cfg.unhide_recent(Path::new("C:/Legacy/Dosya.docx"));
+    assert!(mem_cfg.hidden_recent_files.is_empty());
+
+    // ---------------------------------------------------------------------
+    // 5. [P1 #5] `scan_supported_files_in_folder` BFS Entry & Subdir Caps
+    // ---------------------------------------------------------------------
+    let big_ws = tmp.path().join("capped_ws");
+    std::fs::create_dir_all(&big_ws).unwrap();
+    for i in 0..40 {
+        std::fs::write(big_ws.join(format!("item_{:02}.xlsx", i)), b"x").unwrap();
+    }
+    let capped = scan_supported_files_in_folder_with_caps(&big_ws, 200, 12, 10);
+    assert!(
+        capped.len() <= 12,
+        "MAX_VISITED_ENTRIES sınırı uygulanmalı! bulunan={}",
+        capped.len()
+    );
+
+    // ---------------------------------------------------------------------
+    // 6. [P1 #9 & P2 #11] DOCX `<w:t/>`, RTF `\uN` + Win-1254, ODS Truncation & XML Lookahead
+    // ---------------------------------------------------------------------
+    let write_zip = |path: &Path, entry_name: &str, body: &str| {
+        let f = std::fs::File::create(path).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zw.start_file(entry_name, opts).unwrap();
+        zw.write_all(body.as_bytes()).unwrap();
+        zw.finish().unwrap();
+    };
+
+    // DOCX self-closing `<w:t/>` and `<w:t xml:space="preserve"/>` must not eat following tags!
+    let docx_sc = tmp.path().join("self_closing.docx");
+    write_zip(
+        &docx_sc,
+        "word/document.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>Merhaba </w:t></w:r>
+      <w:r><w:t/></w:r>
+      <w:r><w:t xml:space="preserve"/></w:r>
+      <w:r><w:t>Dünya</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#,
+    );
+    let prev_sc = inspect_file_preview(&docx_sc);
+    assert_eq!(prev_sc.excerpt_lines.first().map(String::as_str), Some("Merhaba Dünya"));
+
+    // RTF `\uN` Unicode escapes + Windows-1254 `\'xx` Turkish hex escapes
+    let rtf_tr = strip_basic_rtf(
+        r"{\rtf1\ansi\ansicpg1254 \'ddstanbul \u287?\u351? ve \'d0\'de\'f0\'fd\'fe \uc2\u304?xx}",
+    );
+    assert!(
+        rtf_tr.contains("İstanbul ğş ve ĞŞğış İ"),
+        "RTF Unicode + Windows-1254 çözümlemesi başarısız: '{}'",
+        rtf_tr
+    );
+
+    // XML entity lookahead limit (<= 12 chars, no whitespace or `&`)
+    assert_eq!(decode_xml_entities("A & B; C"), "A & B; C");
+    assert_eq!(decode_xml_entities("X &amp; Y &lt; Z"), "X & Y < Z");
+    assert_eq!(
+        decode_xml_entities("prefix &veryLongNonEntityToken; suffix"),
+        "prefix &veryLongNonEntityToken; suffix"
+    );
+    assert_eq!(decode_xml_entities("A &foo&amp; B"), "A &foo& B");
+
+    // ODS truncated content.xml badge (`1+ Sayfa`)
+    let ods_big = tmp.path().join("large.ods");
+    let mut big_ods_xml = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><office:document-content><office:body><office:spreadsheet><table:table table:name="Birinci">"#,
+    );
+    big_ods_xml.push_str(&"x".repeat(540 * 1024));
+    big_ods_xml.push_str("</table:table></office:spreadsheet></office:body></office:document-content>");
+    write_zip(&ods_big, "content.xml", &big_ods_xml);
+    let prev_ods = inspect_file_preview(&ods_big);
+    assert!(
+        prev_ods.summary_badges.iter().any(|b| b == "1+ Sayfa"),
+        "Kırpılan ODS dosyası '1+ Sayfa' rozeti göstermeli: {:?}",
+        prev_ods.summary_badges
+    );
+
+    // ---------------------------------------------------------------------
+    // 7. [P1 #6, #8, #9b & P2 #11a] Workspace Redirect, Missing File Guard,
+    //    Palette Selection Reset & Narrow Home Card Height (192px)
+    // ---------------------------------------------------------------------
+    let ctx = egui::Context::default();
+    let mut app = AnvilForgeApp::new(&ctx);
+    for e in &mut app.apps {
+        e.installed = None;
+    }
+
+    // Missing supported file must set Turkish error banner and NOT redirect to Apps
+    app.active_tab = NavTab::Home;
+    app.open_file_routed(&ctx, &tmp.path().join("olmayan_belge.docx"));
+    assert!(
+        app.status_banner
+            .as_ref()
+            .map(|(m, is_err)| *is_err && m.contains("Dosya bulunamadı"))
+            .unwrap_or(false)
+    );
+    assert_eq!(app.active_tab, NavTab::Home);
+
+    // launch_app_by_id & launch_quick_template must clear active_workspace_folder on redirect
+    app.active_workspace_folder = Some(big_ws.clone());
+    app.launch_app_by_id(&ctx, AppId::AnvilGrid, None);
+    assert!(app.active_workspace_folder.is_none());
+    assert_eq!(app.active_tab, NavTab::Apps);
+
+    app.active_workspace_folder = Some(big_ws.clone());
+    app.active_tab = NavTab::Home;
+    app.launch_quick_template(&ctx, QuickTemplate::AcademicArticle);
+    assert!(app.active_workspace_folder.is_none());
+    assert_eq!(app.active_tab, NavTab::Apps);
+
+    // Narrow 640px Home card height must be 192.0
+    app.active_tab = NavTab::Home;
+    run_frame(&mut app, &ctx, Vec2::new(640.0, 540.0), vec![]);
+    assert!(!app.last_card_rects.is_empty());
+    assert!(
+        (app.last_card_rects[0].height() - 192.0).abs() <= 1.0,
+        "Dar tek sütun kart yüksekliği 192px olmalı: {}",
+        app.last_card_rects[0].height()
+    );
+
+    // [P1 #8] Ctrl+K command palette: ArrowDown moves selection, typing resets selection to 0
+    app.command_palette_open = true;
+    app.command_query.clear();
+    app.command_selected = 0;
+    // Frame 1: TextEdit odak ister; Frame 2: odak kilit filtresi (vertical_arrows) etkinleşir
+    run_frame(&mut app, &ctx, Vec2::new(1024.0, 700.0), vec![]);
+    run_frame(&mut app, &ctx, Vec2::new(1024.0, 700.0), vec![]);
+    run_frame(
+        &mut app,
+        &ctx,
+        Vec2::new(1024.0, 700.0),
+        vec![Event::Key {
+            key: Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert_eq!(app.command_selected, 1);
+    run_frame(
+        &mut app,
+        &ctx,
+        Vec2::new(1024.0, 700.0),
+        vec![Event::Text("anvil".to_string())],
+    );
+    assert_eq!(app.command_query, "anvil");
+    assert_eq!(
+        app.command_selected, 0,
+        "Arama metni değiştiğinde komut paleti seçimi 0'a sıfırlanmalı!"
+    );
+    app.command_palette_open = false;
+
+    // ---------------------------------------------------------------------
+    // 8. [P2 #12] Stale Self-Update Temp Installer Cleanup
+    // ---------------------------------------------------------------------
+    let dl_cleanup_dir = tmp.path().join("AnvilForge_Downloads");
+    std::fs::create_dir_all(&dl_cleanup_dir).unwrap();
+    let stale_exe = dl_cleanup_dir.join("AnvilForge_setup_1234_1.exe");
+    let unrelated = dl_cleanup_dir.join("readme.txt");
+    std::fs::write(&stale_exe, b"MZstale").unwrap();
+    std::fs::write(&unrelated, b"keep").unwrap();
+    assert_eq!(
+        cleanup_stale_installers_in(&dl_cleanup_dir, Duration::from_secs(3600)),
+        0,
+        "Yeni indirilen dosya silinmemeli!"
+    );
+    assert!(stale_exe.exists());
+    assert_eq!(
+        cleanup_stale_installers_in(&dl_cleanup_dir, Duration::ZERO),
+        1,
+        "Eskimiş *_setup_*.exe dosyası temizlenmeli!"
+    );
+    assert!(!stale_exe.exists());
+    assert!(unrelated.exists(), "İlgisiz dosya silinmemeli!");
 }

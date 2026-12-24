@@ -57,6 +57,7 @@ mod imp {
     const KEY_SET_VALUE: u32 = 0x0002;
     const KEY_QUERY_VALUE: u32 = 0x0001;
     const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
 
     const WM_NULL: u32 = 0x0000;
     const WM_DESTROY: u32 = 0x0002;
@@ -177,6 +178,17 @@ mod imp {
 
     #[link(name = "advapi32")]
     extern "system" {
+        fn RegCreateKeyExW(
+            hkey: Hkey,
+            sub_key: *const u16,
+            reserved: u32,
+            class: *const u16,
+            options: u32,
+            sam_desired: u32,
+            security_attributes: *const c_void,
+            phk_result: *mut Hkey,
+            disposition: *mut u32,
+        ) -> i32;
         fn RegOpenKeyExW(
             hkey: Hkey,
             sub_key: *const u16,
@@ -278,6 +290,7 @@ mod imp {
         fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
         fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn IsWindow(hwnd: Hwnd) -> i32;
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
         fn RegisterWindowMessageW(lp_string: *const u16) -> u32;
         fn SetTimer(hwnd: Hwnd, n_id_event: usize, u_elapse: u32, lp_timer_func: usize) -> usize;
         fn KillTimer(hwnd: Hwnd, u_id_event: usize) -> i32;
@@ -295,17 +308,13 @@ mod imp {
     }
 
     pub fn set_windows_autostart(enable: bool) -> Result<(), String> {
-        let exe_opt = if enable {
-            Some(
-                std::env::current_exe()
-                    .map_err(|e| format!("Çalıştırılabilir yol alınamadı: {}", e))?,
-            )
+        let entry_opt = if enable {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Çalıştırılabilir yol alınamadı: {}", e))?;
+            Some(crate::diagnostics::validated_startup_registry_entry(&exe)?)
         } else {
             None
         };
-        let entry_opt = exe_opt
-            .as_deref()
-            .map(crate::diagnostics::startup_registry_entry);
         let subkey_str = entry_opt
             .as_ref()
             .map(|e| e.subkey.as_str())
@@ -318,17 +327,24 @@ mod imp {
         let val_name = to_wide(val_name_str);
         unsafe {
             let mut hkey: Hkey = 0;
-            let rc = RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                subkey.as_ptr(),
-                0,
-                KEY_SET_VALUE,
-                &mut hkey,
-            );
-            if rc != 0 {
-                return Err(format!("Başlangıç kayıt defteri açılamadı (kod: {}).", rc));
-            }
-            let res = if let Some(entry) = entry_opt {
+            if let Some(entry) = entry_opt {
+                let rc = RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    subkey.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    KEY_SET_VALUE,
+                    std::ptr::null(),
+                    &mut hkey,
+                    std::ptr::null_mut(),
+                );
+                if rc != 0 || hkey == 0 {
+                    return Err(format!(
+                        "Başlangıç kayıt defteri anahtarı oluşturulamadı (kod: {}).",
+                        rc
+                    ));
+                }
                 let wide_val = to_wide(&entry.value_data);
                 let byte_len = (wide_val.len() * std::mem::size_of::<u16>()) as u32;
                 let wrc = RegSetValueExW(
@@ -339,22 +355,36 @@ mod imp {
                     wide_val.as_ptr() as *const u8,
                     byte_len,
                 );
+                RegCloseKey(hkey);
                 if wrc == 0 {
                     Ok(())
                 } else {
                     Err(format!("Başlangıç kaydı yazılamadı (kod: {}).", wrc))
                 }
             } else {
+                let rc = RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    subkey.as_ptr(),
+                    0,
+                    KEY_SET_VALUE,
+                    &mut hkey,
+                );
+                // 2 = ERROR_FILE_NOT_FOUND (Run anahtarı hiç yoksa zaten kapalıdır)
+                if rc == 2 {
+                    return Ok(());
+                }
+                if rc != 0 || hkey == 0 {
+                    return Err(format!("Başlangıç kayıt defteri açılamadı (kod: {}).", rc));
+                }
                 let drc = RegDeleteValueW(hkey, val_name.as_ptr());
+                RegCloseKey(hkey);
                 // 0 = başarı, 2 = ERROR_FILE_NOT_FOUND (zaten yok)
                 if drc == 0 || drc == 2 {
                     Ok(())
                 } else {
                     Err(format!("Başlangıç kaydı kaldırılamadı (kod: {}).", drc))
                 }
-            };
-            RegCloseKey(hkey);
-            res
+            }
         }
     }
 
@@ -370,6 +400,7 @@ mod imp {
                 KEY_QUERY_VALUE,
                 &mut hkey,
             ) != 0
+                || hkey == 0
             {
                 return false;
             }
@@ -383,8 +414,30 @@ mod imp {
                 std::ptr::null_mut(),
                 &mut size,
             );
+            if rc != 0 || (ty != REG_SZ && ty != REG_EXPAND_SZ) || size < 4 || size > 16_384 {
+                RegCloseKey(hkey);
+                return false;
+            }
+            let mut buf = vec![0u16; (size as usize + 1) / 2];
+            let rc2 = RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                buf.as_mut_ptr() as *mut u8,
+                &mut size,
+            );
             RegCloseKey(hkey);
-            rc == 0 && size > 2
+            if rc2 != 0 {
+                return false;
+            }
+            while buf.last() == Some(&0) {
+                buf.pop();
+            }
+            let raw = String::from_utf16_lossy(&buf);
+            crate::diagnostics::parse_autostart_exe_path(&raw)
+                .map(|p| p.is_file())
+                .unwrap_or(false)
         }
     }
 
@@ -441,6 +494,23 @@ mod imp {
             MAIN_HWND_CACHE.store(search.found, Ordering::Relaxed);
         }
         search.found
+    }
+
+    pub fn is_main_window_visible() -> bool {
+        let h = find_main_window();
+        h != 0 && unsafe { IsWindowVisible(h) != 0 }
+    }
+
+    pub fn try_hide_main_window_if_visible() -> bool {
+        let h = find_main_window();
+        if h != 0 && unsafe { IsWindowVisible(h) != 0 } {
+            unsafe {
+                ShowWindow(h, SW_HIDE);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     pub fn hide_main_window() {
@@ -948,6 +1018,12 @@ mod imp {
         false
     }
 
+    pub fn is_main_window_visible() -> bool {
+        true
+    }
+    pub fn try_hide_main_window_if_visible() -> bool {
+        true
+    }
     pub fn hide_main_window() {}
     pub fn show_and_focus_main_window() {}
 
@@ -965,6 +1041,6 @@ mod imp {
 }
 
 pub use imp::{
-    hide_main_window, is_windows_autostart_enabled, set_windows_autostart,
-    show_and_focus_main_window, SystemTrayHandle,
+    hide_main_window, is_main_window_visible, is_windows_autostart_enabled, set_windows_autostart,
+    show_and_focus_main_window, try_hide_main_window_if_visible, SystemTrayHandle,
 };

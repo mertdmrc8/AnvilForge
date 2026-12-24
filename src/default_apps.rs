@@ -42,11 +42,45 @@ fn friendly_type_name(app: AppId, ext: &str) -> String {
     }
 }
 
+/// Kayıt defteri komut satırına yazılacak `.exe` yolunu normalize eder:
+/// `/` → `\` dönüştürür, `< 260` karakterse `\\?\` önekini temizler ve `"` veya kontrol karakterlerini reddeder.
+pub fn normalize_registry_exe_path(exe_path: &Path) -> Result<String, String> {
+    let mut s = exe_path.to_string_lossy().replace('/', "\\");
+    if s.len() >= 8 && s.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
+        let stripped = format!(r"\\{}", &s[8..]);
+        if stripped.chars().count() < 260 {
+            s = stripped;
+        }
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest.chars().count() < 260 {
+            s = rest.to_string();
+        }
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err("Çalıştırılabilir dosya yolu boş olamaz.".to_string());
+    }
+    if trimmed.contains('"') || trimmed.chars().any(char::is_control) {
+        return Err(
+            "Çalıştırılabilir dosya yolu geçersiz tırnak veya kontrol karakteri içeriyor."
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Belirli bir Anvil uygulaması ve `.exe` yolu için yazılacak tüm `HKCU` kayıt defteri
 /// girdilerini saf, test edilebilir bir liste olarak üretir (kayıt defterini DEĞİŞTİRMEZ).
 pub fn default_app_registry_entries(app: AppId, exe_path: &Path) -> Vec<RegistryStringEntry> {
     let app_name = app.name();
-    let exe_str = exe_path.to_string_lossy().to_string();
+    let exe_str = normalize_registry_exe_path(exe_path).unwrap_or_else(|_| {
+        exe_path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .chars()
+            .filter(|c| *c != '"' && !c.is_control())
+            .collect()
+    });
     let open_cmd = format!("\"{}\" \"%1\"", exe_str);
     let default_icon = format!("\"{}\",0", exe_str);
     let cap_subkey = format!(r"Software\{}\Capabilities", app_name);
@@ -125,6 +159,7 @@ pub fn register_app_as_default(app: AppId, exe_path: &Path) -> Result<usize, Str
             exe_path.display()
         ));
     }
+    let _validated = normalize_registry_exe_path(exe_path)?;
 
     let entries = default_app_registry_entries(app, exe_path);
     let ext_count = default_extensions_for_app(app).len();

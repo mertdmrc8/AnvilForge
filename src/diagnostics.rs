@@ -143,6 +143,21 @@ pub fn scan_cleanable_cache_in(dirs: &[PathBuf]) -> CacheScanReport {
     report
 }
 
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn scan_path_recursive(path: &Path, depth: usize, report: &mut CacheScanReport) {
     if depth > MAX_CACHE_SCAN_DEPTH {
         return;
@@ -150,7 +165,7 @@ fn scan_path_recursive(path: &Path, depth: usize, report: &mut CacheScanReport) 
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&meta) {
         return;
     }
     if meta.is_file() {
@@ -187,7 +202,7 @@ fn clean_path_recursive(
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&meta) {
         return;
     }
     if meta.is_file() {
@@ -242,12 +257,53 @@ pub fn collect_system_health(apps: &[AppEntry]) -> SystemHealthReport {
 
 /// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` altında `"AnvilForge"`
 /// başlangıç kaydı için yazılacak saf, test edilebilir kayıt defteri girdisini üretir.
+/// `< 260` karakterse `\\?\` önekini temizler, `/` → `\` normalize eder ve tırnak/kontrol karakterlerini ayıklar.
+#[allow(dead_code)]
 pub fn startup_registry_entry(exe_path: &Path) -> RegistryStringEntry {
+    let clean_exe = crate::default_apps::normalize_registry_exe_path(exe_path).unwrap_or_else(|_| {
+        exe_path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .chars()
+            .filter(|c| *c != '"' && !c.is_control())
+            .collect()
+    });
     RegistryStringEntry {
         subkey: AUTOSTART_RUN_SUBKEY.to_string(),
         value_name: AUTOSTART_VALUE_NAME.to_string(),
-        value_data: format!("\"{}\" --minimized", exe_path.display()),
+        value_data: format!("\"{}\" --minimized", clean_exe),
     }
+}
+
+/// Başlangıç kayıt defteri girdisini sıkı doğrulamayla üretir (`"` veya kontrol karakteri içeren yolları reddeder).
+#[cfg_attr(any(not(windows), test), allow(dead_code))]
+pub fn validated_startup_registry_entry(exe_path: &Path) -> Result<RegistryStringEntry, String> {
+    let clean_exe = crate::default_apps::normalize_registry_exe_path(exe_path)?;
+    Ok(RegistryStringEntry {
+        subkey: AUTOSTART_RUN_SUBKEY.to_string(),
+        value_name: AUTOSTART_VALUE_NAME.to_string(),
+        value_data: format!("\"{}\" --minimized", clean_exe),
+    })
+}
+
+/// `HKCU\...\Run` kayıt defteri dizesinden (örn. `"C:\Program Files\AnvilForge\AnvilForge.exe" --minimized`)
+/// hedef `.exe` yolunu ayrıştırır.
+#[cfg_attr(any(not(windows), test), allow(dead_code))]
+pub fn parse_autostart_exe_path(reg_value: &str) -> Option<PathBuf> {
+    let trimmed = reg_value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let exe_str = if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let end_quote = after_quote.find('"')?;
+        after_quote[..end_quote].trim()
+    } else {
+        trimmed.split_whitespace().next()?
+    };
+    if exe_str.is_empty() || exe_str.chars().any(char::is_control) {
+        return None;
+    }
+    Some(PathBuf::from(exe_str))
 }
 
 /// Geçerli kullanıcı için Windows ile otomatik başlatmanın etkin olup olmadığını sorgular.

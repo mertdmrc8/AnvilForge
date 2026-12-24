@@ -61,6 +61,7 @@ impl BridgeSessionState {
 pub struct GridBridgeSummary {
     pub source_path: Option<PathBuf>,
     pub source_file_name: String,
+    pub source_exists: bool,
     pub sheet_name: String,
     pub range_a1: String,
     pub row_count: usize,
@@ -68,6 +69,12 @@ pub struct GridBridgeSummary {
     pub updated_at: Option<String>,
     /// Anlık görüntüdeki ilk en fazla 3 satır × 3 sütun hücre metinleri.
     pub preview_rows: Vec<Vec<String>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BridgeFileStamp {
+    pub modified: Option<SystemTime>,
+    pub len: u64,
 }
 
 impl GridBridgeSummary {
@@ -89,10 +96,7 @@ impl GridBridgeSummary {
     }
 
     pub fn source_exists(&self) -> bool {
-        self.source_path
-            .as_deref()
-            .map(Path::is_file)
-            .unwrap_or(false)
+        self.source_exists
     }
 
     /// Kayıt zamanını okunaklı tarih/saat biçimine dönüştürür (`GG.AA.YYYY SS:DD:sn`).
@@ -134,8 +138,37 @@ pub fn bridge_file_path() -> PathBuf {
 }
 
 /// `%LOCALAPPDATA%\AnvilForge\bridge_last_table.json` dosyasını okur; yoksa veya geçersizse `None` döner.
+#[allow(dead_code)]
 pub fn read_grid_bridge_summary() -> Option<GridBridgeSummary> {
     read_grid_bridge_summary_from(&bridge_file_path())
+}
+
+/// Köprü dosyasının `(modified_time, file_len)` damgasını kontrol eder; değişmediyse
+/// çok MB'lık JSON dosyasını yeniden okumadan ve ayrıştırmadan hemen döner.
+pub fn read_grid_bridge_if_changed(
+    cached_stamp: &mut Option<BridgeFileStamp>,
+    current: &mut Option<GridBridgeSummary>,
+) {
+    let path = bridge_file_path();
+    let Ok(meta) = fs::metadata(&path) else {
+        *cached_stamp = None;
+        *current = None;
+        return;
+    };
+    if !meta.is_file() || meta.len() > 8 * 1024 * 1024 {
+        *cached_stamp = None;
+        *current = None;
+        return;
+    }
+    let stamp = BridgeFileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    };
+    if *cached_stamp == Some(stamp) {
+        return;
+    }
+    *cached_stamp = Some(stamp);
+    *current = read_grid_bridge_summary_from(&path);
 }
 
 /// Belirli bir JSON dosya yolundan köprü özetini okur (test edilebilir).
@@ -195,6 +228,10 @@ pub fn parse_grid_bridge_json(raw: &str) -> Option<GridBridgeSummary> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let source_exists = source_path
+        .as_deref()
+        .map(Path::is_file)
+        .unwrap_or(false);
     let source_file_name = source_path
         .as_deref()
         .and_then(|p| p.file_name())
@@ -224,6 +261,7 @@ pub fn parse_grid_bridge_json(raw: &str) -> Option<GridBridgeSummary> {
     Some(GridBridgeSummary {
         source_path,
         source_file_name,
+        source_exists,
         sheet_name,
         range_a1,
         row_count,
