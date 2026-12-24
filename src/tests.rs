@@ -4,7 +4,10 @@ use std::time::Instant;
 use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, Vec2};
 
 use crate::app::{truncate_ellipsis, AnvilForgeApp, NavTab, PaletteCategory};
-use crate::bridge::{parse_grid_bridge_json, read_grid_bridge_summary_from};
+use crate::bridge::{
+    clear_grid_bridge_at, format_bridge_timestamp, is_anvilgrid_running, parse_grid_bridge_json,
+    read_grid_bridge_summary_from, BridgeSessionState, UNNAMED_WORKBOOK_TR,
+};
 use crate::catalog::{
     find_uninstaller_near, fold_turkish_search, fuzzy_match_score, is_newer_version,
     normalize_path_key, route_file_to_app, validate_external_url, AppId, InstalledInfo,
@@ -1368,7 +1371,7 @@ fn test_v170_file_preview_diagnostics_cache_clean_and_autostart() {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.7.0");
+    assert!(is_newer_version("1.6.9", crate::updater::CURRENT_VERSION));
 
     let forbidden = [
         "anvil office suite",
@@ -1820,4 +1823,237 @@ fn test_v170_file_preview_diagnostics_cache_clean_and_autostart() {
         assert!(pal_r.min.x >= 0.0 && pal_r.max.x <= vp.x + 2.0);
         app.command_palette_open = false;
     }
+}
+
+#[test]
+fn test_v180_bridge_live_vs_previous_session_preview_and_clear() {
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.0");
+
+    let forbidden = [
+        "anvil office suite",
+        "ms word",
+        "ms excel",
+        "ms office",
+        "tugbay",
+    ];
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // ---------------------------------------------------------------------
+    // 1. GridBridgeSummary: 3×3 değer önizlemesi, zaman damgası, kaynak adı
+    // ---------------------------------------------------------------------
+    let fake_xlsx = tmp.path().join("Q4_Butce_2026.xlsx");
+    std::fs::write(&fake_xlsx, b"xlsx-bytes").unwrap();
+    let bridge_file = tmp.path().join("bridge_last_table.json");
+    std::fs::write(
+        &bridge_file,
+        serde_json::json!({
+            "source_path": fake_xlsx.to_string_lossy().to_string(),
+            "sheet_name": "Sayfa1",
+            "range_a1": "A1:D5",
+            "rows": [
+                ["Ürün", "Adet", "Fiyat", "Toplam"],
+                ["Çelik Profil", 12, 450, 5400],
+                ["Bakır Kablo", 8, 320, 2560],
+                ["Alüminyum", 5, 210, 1050],
+                ["Toplam", 25, null, 9010]
+            ],
+            "updated_at": "2026-12-24T08:30:45Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let summary = read_grid_bridge_summary_from(&bridge_file)
+        .expect("Geçerli bridge_last_table.json okunmalı!");
+    assert_eq!(summary.source_file_name, "Q4_Butce_2026.xlsx");
+    assert_eq!(summary.qualified_range(), "Sayfa1!A1:D5");
+    assert_eq!(summary.row_count, 5);
+    assert_eq!(summary.col_count, 4);
+    assert_eq!(summary.dimensions_tr(), "5 × 4");
+    assert!(summary.source_exists());
+    assert_eq!(
+        summary.formatted_updated_at().as_deref(),
+        Some("24.12.2026 08:30:45")
+    );
+
+    // İlk 3 satır × 3 sütun önizleme doğrulaması
+    assert_eq!(summary.preview_rows.len(), 3);
+    assert_eq!(summary.preview_col_count(), 3);
+    assert_eq!(
+        summary.preview_rows[0],
+        vec!["Ürün".to_string(), "Adet".to_string(), "Fiyat".to_string()]
+    );
+    assert_eq!(
+        summary.preview_rows[1],
+        vec!["Çelik Profil".to_string(), "12".to_string(), "450".to_string()]
+    );
+    assert_eq!(
+        summary.preview_rows[2],
+        vec!["Bakır Kablo".to_string(), "8".to_string(), "320".to_string()]
+    );
+
+    // Kaydedilmemiş çalışma kitabı (source_path boş/yok) + Unix epoch zaman damgası
+    let unnamed_json = serde_json::json!({
+        "source_path": "",
+        "sheet_name": "Sayfa1",
+        "range_a1": "A4:B5",
+        "rows": [
+            ["İstanbul", true],
+            [null, 42]
+        ],
+        "updated_at": 1766565000
+    })
+    .to_string();
+    let unnamed = parse_grid_bridge_json(&unnamed_json).expect("Adsız köprü özeti ayrıştırılmalı!");
+    assert_eq!(unnamed.source_file_name, UNNAMED_WORKBOOK_TR);
+    assert_eq!(unnamed.source_file_name, "Kaydedilmemiş Çalışma Kitabı");
+    assert_eq!(unnamed.qualified_range(), "Sayfa1!A4:B5");
+    assert_eq!(unnamed.preview_rows.len(), 2);
+    assert_eq!(unnamed.preview_col_count(), 2);
+    assert_eq!(unnamed.preview_rows[0], vec!["İstanbul", "DOĞRU"]);
+    assert_eq!(unnamed.preview_rows[1], vec!["", "42"]);
+    assert_eq!(
+        unnamed.formatted_updated_at().as_deref(),
+        Some("24.12.2025 08:30:00")
+    );
+    assert_eq!(format_bridge_timestamp("2026-12-24 14:05"), "24.12.2026 14:05");
+
+    // Canlı Oturum vs Önceki Oturum Anlık Görüntüsü etiket & açıklama kontrolü
+    let live_st = BridgeSessionState::from_anvilgrid_running(true);
+    let prev_st = BridgeSessionState::from_anvilgrid_running(false);
+    assert!(live_st.is_live());
+    assert!(!prev_st.is_live());
+    assert_eq!(live_st.badge_label_tr(), "Canlı Oturum");
+    assert_eq!(prev_st.badge_label_tr(), "Önceki Oturum Anlık Görüntüsü");
+    assert!(prev_st.description_tr().contains("çalışmıyor"));
+
+    // Süreç denetimi konsol penceresi açmadan hızlıca tamamlanmalı (duman testi)
+    let _running_now = is_anvilgrid_running();
+
+    // Yasaklı marka ibaresi denetimi (tüm köprü etiketleri ve açıklamaları)
+    for text in [
+        live_st.badge_label_tr(),
+        live_st.description_tr(),
+        prev_st.badge_label_tr(),
+        prev_st.description_tr(),
+        UNNAMED_WORKBOOK_TR,
+        &summary.source_file_name,
+        &summary.qualified_range(),
+    ] {
+        let low = text.to_lowercase();
+        for f in forbidden {
+            assert!(!low.contains(f), "Köprü metninde yasaklı ibare '{}': {}", f, text);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 2. clear_grid_bridge_at(path): anlık görüntü dosyasını temizleme
+    // ---------------------------------------------------------------------
+    assert!(bridge_file.is_file());
+    assert_eq!(clear_grid_bridge_at(&bridge_file), Ok(true));
+    assert!(!bridge_file.exists(), "clear_grid_bridge_at dosyayı silmeli!");
+    assert_eq!(
+        clear_grid_bridge_at(&bridge_file),
+        Ok(false),
+        "Olmayan dosyada tekrar çağrı hatasız Ok(false) dönmeli!"
+    );
+    assert!(read_grid_bridge_summary_from(&bridge_file).is_none());
+
+    // ---------------------------------------------------------------------
+    // 3. Headless UI: Canlı Oturum & Önceki Oturum Anlık Görüntüsü (640x500, 820x540, 1280x800)
+    // ---------------------------------------------------------------------
+    let ctx = egui::Context::default();
+    let mut app = AnvilForgeApp::new(&ctx);
+
+    for (anvilgrid_running, expected_badge, bridge_data) in [
+        (true, "Canlı Oturum", summary.clone()),
+        (false, "Önceki Oturum Anlık Görüntüsü", unnamed.clone()),
+    ] {
+        app.anvilgrid_running = anvilgrid_running;
+        app.grid_bridge = Some(bridge_data);
+
+        for vp in [
+            Vec2::new(640.0, 500.0),
+            Vec2::new(820.0, 540.0),
+            Vec2::new(1280.0, 800.0),
+        ] {
+            for &tm in ThemeMode::ALL {
+                app.settings.theme = tm;
+                for &tab in &[NavTab::Home, NavTab::Apps] {
+                    app.active_tab = tab;
+                    app.active_workspace_folder = None;
+                    run_frame(&mut app, &ctx, vp, vec![]);
+
+                    let card_r = app
+                        .last_bridge_card_rect
+                        .expect("Ekosistem Köprüsü kartı çizilmeli!");
+                    assert!(
+                        card_r.min.x >= 0.0 && card_r.max.x <= vp.x + 2.0,
+                        "Köprü kartı {:?} {:?} {:?} görünümünde taştı: {:?}",
+                        vp,
+                        tm,
+                        tab,
+                        card_r
+                    );
+
+                    let prev_r = app
+                        .last_bridge_preview_rect
+                        .expect("3×3 değer önizleme şeridi çizilmeli!");
+                    assert!(
+                        prev_r.min.x >= card_r.min.x - 1.0 && prev_r.max.x <= card_r.max.x + 1.0,
+                        "Önizleme şeridi köprü kartının dışına taştı: prev={:?} card={:?}",
+                        prev_r,
+                        card_r
+                    );
+                    assert!(
+                        prev_r.min.y >= card_r.min.y - 1.0 && prev_r.max.y <= card_r.max.y + 1.0,
+                        "Önizleme şeridi dikeyde taştı: prev={:?} card={:?}",
+                        prev_r,
+                        card_r
+                    );
+
+                    let clear_r = app
+                        .last_bridge_clear_btn_rect
+                        .expect("Köprüyü Temizle düğmesi çizilmeli!");
+                    assert!(
+                        clear_r.max.x <= card_r.max.x + 1.0 && clear_r.max.x <= vp.x + 2.0,
+                        "Köprüyü Temizle düğmesi taştı: clear={:?} card={:?}",
+                        clear_r,
+                        card_r
+                    );
+                    assert!(
+                        !clear_r.shrink(1.0).intersects(prev_r.shrink(1.0)),
+                        "Köprüyü Temizle düğmesi önizleme şeridiyle çakıştı!"
+                    );
+
+                    assert_eq!(
+                        app.last_bridge_status_badge_text.as_deref(),
+                        Some(expected_badge)
+                    );
+                    assert!(app.last_top_bar_bounds.0 <= app.last_top_bar_bounds.1 + 1.0);
+                    for c in &app.last_card_rects {
+                        assert!(
+                            !c.shrink(1.0).intersects(card_r.shrink(1.0)),
+                            "Köprü kartı uygulama kartıyla çakıştı! vp={:?} tab={:?} card={:?} app={:?}",
+                            vp,
+                            tab,
+                            card_r,
+                            c
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // UI üzerinden temizleme eylemi `grid_bridge` durumunu sıfırlamalı ve rozeti kaldırmalı
+    app.clear_ecosystem_bridge();
+    assert!(app.grid_bridge.is_none());
+    app.active_tab = NavTab::Home;
+    run_frame(&mut app, &ctx, Vec2::new(820.0, 540.0), vec![]);
+    assert!(app.last_bridge_card_rect.is_some());
+    assert!(app.last_bridge_preview_rect.is_none());
+    assert!(app.last_bridge_clear_btn_rect.is_none());
+    assert!(app.last_bridge_status_badge_text.is_none());
 }

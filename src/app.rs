@@ -16,7 +16,10 @@ use egui::{
     Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
 
-use crate::bridge::{read_grid_bridge_summary, GridBridgeSummary};
+use crate::bridge::{
+    clear_grid_bridge, is_anvilgrid_running, read_grid_bridge_summary, BridgeSessionState,
+    GridBridgeSummary,
+};
 use crate::catalog::{
     detect_installed_app, fuzzy_match_score, is_newer_version, launch_app, launch_app_with_args,
     launch_app_with_template, normalize_path_key, open_external_url, open_folder,
@@ -165,6 +168,7 @@ pub struct AnvilForgeApp {
     pub command_selected: usize,
 
     pub grid_bridge: Option<GridBridgeSummary>,
+    pub anvilgrid_running: bool,
     last_bridge_poll: Instant,
     pub profile_sync_status: Option<(String, bool)>,
     pub default_apps_status: Option<(String, bool)>,
@@ -222,6 +226,12 @@ pub struct AnvilForgeApp {
     pub last_scroll_rect: Option<Rect>,
     #[allow(dead_code)]
     pub last_bridge_card_rect: Option<Rect>,
+    #[allow(dead_code)]
+    pub last_bridge_preview_rect: Option<Rect>,
+    #[allow(dead_code)]
+    pub last_bridge_clear_btn_rect: Option<Rect>,
+    #[allow(dead_code)]
+    pub last_bridge_status_badge_text: Option<String>,
     #[allow(dead_code)]
     pub last_profile_card_rect: Option<Rect>,
     #[allow(dead_code)]
@@ -286,6 +296,7 @@ impl AnvilForgeApp {
             command_query: String::new(),
             command_selected: 0,
             grid_bridge: None,
+            anvilgrid_running: false,
             last_bridge_poll: Instant::now(),
             profile_sync_status: None,
             default_apps_status: None,
@@ -323,6 +334,9 @@ impl AnvilForgeApp {
             last_palette_item_count: 0,
             last_scroll_rect: None,
             last_bridge_card_rect: None,
+            last_bridge_preview_rect: None,
+            last_bridge_clear_btn_rect: None,
+            last_bridge_status_badge_text: None,
             last_profile_card_rect: None,
             last_default_apps_card_rect: None,
             last_feedback_modal_rect: None,
@@ -507,6 +521,31 @@ impl AnvilForgeApp {
         self.system_health = collect_system_health(&self.apps);
         if !cfg!(test) {
             self.grid_bridge = read_grid_bridge_summary();
+            self.anvilgrid_running = is_anvilgrid_running();
+        }
+    }
+
+    pub fn bridge_session_state(&self) -> BridgeSessionState {
+        BridgeSessionState::from_anvilgrid_running(self.anvilgrid_running)
+    }
+
+    pub fn clear_ecosystem_bridge(&mut self) {
+        let result = if cfg!(test) {
+            Ok(self.grid_bridge.is_some())
+        } else {
+            clear_grid_bridge()
+        };
+        match result {
+            Ok(_) => {
+                self.grid_bridge = None;
+                self.status_banner = Some((
+                    "Ekosistem köprüsü anlık görüntüsü temizlendi.".to_string(),
+                    false,
+                ));
+            }
+            Err(e) => {
+                self.status_banner = Some((e, true));
+            }
         }
     }
 
@@ -1462,6 +1501,9 @@ impl AnvilForgeApp {
         self.last_palette_item_count = 0;
         self.last_scroll_rect = None;
         self.last_bridge_card_rect = None;
+        self.last_bridge_preview_rect = None;
+        self.last_bridge_clear_btn_rect = None;
+        self.last_bridge_status_badge_text = None;
         self.last_profile_card_rect = None;
         self.last_default_apps_card_rect = None;
         self.last_feedback_modal_rect = None;
@@ -1475,6 +1517,7 @@ impl AnvilForgeApp {
         }
         if !cfg!(test) && self.last_bridge_poll.elapsed().as_secs() >= 3 {
             self.grid_bridge = read_grid_bridge_summary();
+            self.anvilgrid_running = is_anvilgrid_running();
             self.last_bridge_poll = Instant::now();
         }
 
@@ -5942,40 +5985,70 @@ impl AnvilForgeApp {
     ) {
         let avail_w = ui.available_width().max(240.0);
         let bridge_snapshot = self.grid_bridge.clone();
-        let has_live = bridge_snapshot.is_some();
-        let border_col = if has_live {
+        let has_snapshot = bridge_snapshot.is_some();
+        let session_state = self.bridge_session_state();
+        let is_live = has_snapshot && session_state.is_live();
+
+        // Canlı oturum: yeşil vurgu; önceki oturum anlık görüntüsü: yumuşak kehribar vurgu
+        let (amber_border, amber_badge_bg, amber_badge_fg) = if pal.dark {
+            (
+                Color32::from_rgb(204, 148, 52),
+                Color32::from_rgb(56, 42, 18),
+                Color32::from_rgb(251, 191, 74),
+            )
+        } else {
+            (
+                Color32::from_rgb(196, 132, 32),
+                Color32::from_rgb(254, 243, 214),
+                Color32::from_rgb(146, 82, 10),
+            )
+        };
+        let (live_badge_bg, live_badge_fg) = if pal.dark {
+            (Color32::from_rgb(24, 52, 38), pal.grid_green_bright)
+        } else {
+            (Color32::from_rgb(228, 246, 235), pal.grid_green)
+        };
+
+        let border_col = if is_live {
             pal.grid_green_bright
+        } else if has_snapshot {
+            amber_border
         } else {
             pal.border
+        };
+        let icon_col = if is_live {
+            pal.grid_green_bright
+        } else if has_snapshot {
+            amber_badge_fg
+        } else {
+            pal.accent_bright
         };
 
         let mut launch_write = false;
         let mut launch_press = false;
         let mut open_source: Option<PathBuf> = None;
+        let mut clear_bridge = false;
+        let mut preview_rect_out: Option<Rect> = None;
+        let mut clear_btn_rect_out: Option<Rect> = None;
+        let mut status_badge_out: Option<String> = None;
 
         let card_resp = Frame::new()
             .fill(pal.card_bg)
-            .stroke(Stroke::new(if has_live { 1.2_f32 } else { 1.0_f32 }, border_col))
+            .stroke(Stroke::new(
+                if has_snapshot { 1.2_f32 } else { 1.0_f32 },
+                border_col,
+            ))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(14, 11))
             .show(ui, |ui| {
                 let inner_w = (avail_w - 30.0).max(200.0);
                 ui.set_width(inner_w);
 
-                // Üst başlık + ekosistem akış hapları
+                // Üst başlık + ekosistem akış hapları + canlı/anlık görüntü durum rozeti
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                     let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                    paint_icon(
-                        ui.painter(),
-                        ic_r.shrink(1.0),
-                        Icon::Bridge,
-                        if has_live {
-                            pal.grid_green_bright
-                        } else {
-                            pal.accent_bright
-                        },
-                    );
+                    paint_icon(ui.painter(), ic_r.shrink(1.0), Icon::Bridge, icon_col);
                     ui.label(
                         egui::RichText::new("Ekosistem Köprüsü")
                             .font(bold_font(12.8))
@@ -5995,34 +6068,47 @@ impl AnvilForgeApp {
                     );
                     paint_badge(ui, "AnvilPress", pal.press_violet, Color32::WHITE);
 
-                    if has_live {
-                        paint_badge(
-                            ui,
-                            "Canlı Tablo Hazır",
-                            if pal.dark {
-                                Color32::from_rgb(24, 52, 38)
-                            } else {
-                                Color32::from_rgb(228, 246, 235)
-                            },
-                            if pal.dark {
-                                pal.grid_green_bright
-                            } else {
-                                pal.grid_green
-                            },
-                        );
+                    if has_snapshot {
+                        let badge_label = session_state.badge_label_tr();
+                        let (bg, fg) = if is_live {
+                            (live_badge_bg, live_badge_fg)
+                        } else {
+                            (amber_badge_bg, amber_badge_fg)
+                        };
+                        paint_badge(ui, badge_label, bg, fg);
+                        status_badge_out = Some(badge_label.to_string());
                     }
                 });
 
                 ui.add_space(6.0);
 
                 if let Some(ref br) = bridge_snapshot {
+                    // Canlı oturum vs önceki oturum açıklaması
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(session_state.description_tr())
+                                .font(regular_font(10.8))
+                                .color(if is_live {
+                                    pal.text_muted
+                                } else {
+                                    amber_badge_fg
+                                }),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(5.0);
+
+                    // 1. Kaynak dosya adı, 2. Sayfa & hücre aralığı + boyut, 3. Kayıt zamanı
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                        ui.label(
-                            egui::RichText::new(truncate_ellipsis(&br.source_file_name, 34))
+                        let src_lbl = ui.label(
+                            egui::RichText::new(truncate_ellipsis(&br.source_file_name, 38))
                                 .font(bold_font(11.5))
                                 .color(pal.text_primary),
                         );
+                        if let Some(ref sp) = br.source_path {
+                            src_lbl.on_hover_text(sp.display().to_string());
+                        }
                         let qrange = br.qualified_range();
                         if !qrange.is_empty() {
                             paint_badge(ui, &qrange, pal.sidebar_bg, pal.accent_bright);
@@ -6035,19 +6121,151 @@ impl AnvilForgeApp {
                                 pal.text_primary,
                             );
                         }
-                        if let Some(ref ts) = br.updated_at {
-                            ui.label(
-                                egui::RichText::new(format!("· {}", truncate_ellipsis(ts, 22)))
-                                    .font(regular_font(10.2))
-                                    .color(pal.text_muted),
+                        if let Some(ts) = br.formatted_updated_at() {
+                            paint_badge(
+                                ui,
+                                &format!("Kayıt: {}", ts),
+                                pal.sidebar_bg,
+                                pal.text_muted,
                             );
                         }
                     });
+
+                    // 4. Kompakt değer önizleme şeridi (ilk en fazla 3 satır × 3 sütun)
+                    if !br.preview_rows.is_empty() {
+                        ui.add_space(6.0);
+                        let vis_cols = br.preview_col_count().max(1);
+                        let prev_resp = Frame::new()
+                            .fill(pal.sidebar_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                let table_w = (inner_w - 18.0).max(160.0);
+                                ui.set_width(table_w);
+
+                                let cap = if br.row_count > br.preview_rows.len()
+                                    || br.col_count > vis_cols
+                                {
+                                    format!(
+                                        "Değer Önizlemesi (ilk {} × {} / toplam {})",
+                                        br.preview_rows.len(),
+                                        vis_cols,
+                                        br.dimensions_tr()
+                                    )
+                                } else {
+                                    format!(
+                                        "Değer Önizlemesi ({} × {})",
+                                        br.preview_rows.len(),
+                                        vis_cols
+                                    )
+                                };
+                                ui.label(
+                                    egui::RichText::new(cap)
+                                        .font(bold_font(10.0))
+                                        .color(pal.text_muted),
+                                );
+                                ui.add_space(3.0);
+
+                                let row_h = 20.0_f32;
+                                let total_h = row_h * br.preview_rows.len() as f32;
+                                let (grid_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(table_w, total_h),
+                                    Sense::hover(),
+                                );
+                                let col_w = (grid_rect.width() / vis_cols as f32).max(40.0);
+                                let max_chars = ((col_w - 10.0) / 6.2).floor().max(4.0) as usize;
+                                let painter = ui.painter();
+
+                                for (r_idx, row) in br.preview_rows.iter().enumerate() {
+                                    let y0 = grid_rect.min.y + r_idx as f32 * row_h;
+                                    let row_rect = Rect::from_min_size(
+                                        Pos2::new(grid_rect.min.x, y0),
+                                        Vec2::new(grid_rect.width(), row_h),
+                                    );
+                                    let row_bg = if r_idx == 0 {
+                                        pal.card_bg
+                                    } else if r_idx % 2 == 1 {
+                                        pal.input_bg
+                                    } else {
+                                        pal.sidebar_bg
+                                    };
+                                    painter.rect_filled(row_rect, CornerRadius::ZERO, row_bg);
+
+                                    for c_idx in 0..vis_cols {
+                                        let x0 = grid_rect.min.x + c_idx as f32 * col_w;
+                                        let w = if c_idx + 1 == vis_cols {
+                                            (grid_rect.max.x - x0).max(1.0)
+                                        } else {
+                                            col_w
+                                        };
+                                        let cell_rect = Rect::from_min_size(
+                                            Pos2::new(x0, y0),
+                                            Vec2::new(w, row_h),
+                                        );
+                                        let val = row
+                                            .get(c_idx)
+                                            .map(String::as_str)
+                                            .unwrap_or("");
+                                        let disp = if val.is_empty() {
+                                            "—".to_string()
+                                        } else {
+                                            truncate_ellipsis(val, max_chars)
+                                        };
+                                        let font = if r_idx == 0 {
+                                            bold_font(10.2)
+                                        } else {
+                                            regular_font(10.2)
+                                        };
+                                        let text_col = if val.is_empty() {
+                                            pal.text_muted
+                                        } else {
+                                            pal.text_primary
+                                        };
+                                        let clip = cell_rect.shrink2(Vec2::new(5.0, 1.0));
+                                        painter.with_clip_rect(clip).text(
+                                            Pos2::new(clip.min.x, cell_rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            disp,
+                                            font,
+                                            text_col,
+                                        );
+
+                                        if c_idx > 0 {
+                                            painter.line_segment(
+                                                [
+                                                    Pos2::new(x0, y0),
+                                                    Pos2::new(x0, y0 + row_h),
+                                                ],
+                                                Stroke::new(1.0_f32, pal.divider),
+                                            );
+                                        }
+                                    }
+
+                                    if r_idx > 0 {
+                                        painter.line_segment(
+                                            [
+                                                Pos2::new(grid_rect.min.x, y0),
+                                                Pos2::new(grid_rect.max.x, y0),
+                                            ],
+                                            Stroke::new(1.0_f32, pal.divider),
+                                        );
+                                    }
+                                }
+                                painter.rect_stroke(
+                                    grid_rect,
+                                    CornerRadius::same(4),
+                                    Stroke::new(1.0_f32, pal.divider),
+                                    egui::StrokeKind::Inside,
+                                );
+                            });
+                        preview_rect_out = Some(prev_resp.response.rect);
+                    }
                 } else {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(
-                                "AnvilGrid'de kopyaladığınız tablo aralığı burada canlı özetlenir; tek tıkla AnvilWrite'a yapıştırıp AnvilPress'te PDF'e dönüştürebilirsiniz.",
+                                "AnvilGrid'de kopyaladığınız tablo aralığı burada özetlenir; tek tıkla AnvilWrite'a yapıştırıp AnvilPress'te PDF'e dönüştürebilirsiniz.",
                             )
                             .font(regular_font(11.0))
                             .color(pal.text_muted),
@@ -6084,13 +6302,77 @@ impl AnvilForgeApp {
                                 }
                             }
                         }
+
+                        // 5. Tek tıkla "Köprüyü Temizle" düğmesi (ikon + etiket, PointingHand)
+                        let clear_lbl = "Köprüyü Temizle";
+                        let font = regular_font(12.0);
+                        let galley = ui.painter().layout_no_wrap(
+                            clear_lbl.to_string(),
+                            font.clone(),
+                            pal.text_primary,
+                        );
+                        let btn_w = (galley.size().x + 38.0).max(128.0);
+                        let (btn_r, btn_resp) =
+                            ui.allocate_exact_size(Vec2::new(btn_w, 30.0), Sense::click());
+                        if btn_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let fill = if btn_resp.hovered() {
+                            pal.btn_hover_bg
+                        } else {
+                            pal.input_bg
+                        };
+                        let stroke_col = if btn_resp.hovered() {
+                            pal.danger_red
+                        } else {
+                            pal.border
+                        };
+                        let fg_col = if btn_resp.hovered() {
+                            pal.danger_red
+                        } else {
+                            pal.text_primary
+                        };
+                        ui.painter()
+                            .rect_filled(btn_r, CornerRadius::same(6), fill);
+                        ui.painter().rect_stroke(
+                            btn_r,
+                            CornerRadius::same(6),
+                            Stroke::new(1.0_f32, stroke_col),
+                            egui::StrokeKind::Inside,
+                        );
+                        let ic_rect = Rect::from_center_size(
+                            Pos2::new(btn_r.min.x + 15.0, btn_r.center().y),
+                            Vec2::splat(13.0),
+                        );
+                        paint_icon(ui.painter(), ic_rect, Icon::Trash, fg_col);
+                        ui.painter().text(
+                            Pos2::new(btn_r.min.x + 26.0, btn_r.center().y),
+                            Align2::LEFT_CENTER,
+                            clear_lbl,
+                            font,
+                            fg_col,
+                        );
+                        clear_btn_rect_out = Some(btn_r);
+                        if btn_resp
+                            .on_hover_text(
+                                "Kayıtlı köprü tablosu anlık görüntüsünü (bridge_last_table.json) temizler",
+                            )
+                            .clicked()
+                        {
+                            clear_bridge = true;
+                        }
                     }
                 });
             });
 
         self.last_bridge_card_rect = Some(card_resp.response.rect);
+        self.last_bridge_preview_rect = preview_rect_out;
+        self.last_bridge_clear_btn_rect = clear_btn_rect_out;
+        self.last_bridge_status_badge_text = status_badge_out;
 
-        if launch_write {
+        if clear_bridge {
+            self.clear_ecosystem_bridge();
+        } else if launch_write {
             self.launch_app_by_id(ctx, AppId::AnvilWrite, None);
         } else if launch_press {
             self.launch_app_by_id(ctx, AppId::AnvilPress, None);
