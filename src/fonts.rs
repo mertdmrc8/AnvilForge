@@ -2,18 +2,59 @@
 //! + Windows 11 `Segoe Fluent Icons`) ve sıfır ek yükle tam-piksel çizim ayarları.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use egui::{FontData, FontDefinitions, FontFamily};
+use egui::{FontData, FontDefinitions, FontFamily, FontId, Id};
 
-static FLUENT_ICONS_LOADED: AtomicBool = AtomicBool::new(false);
+pub const FORGE_DEFAULT_FONT_OPTIONS: &[(&str, &str)] = &[
+    ("Calibri", "calibri.ttf"),
+    ("Segoe UI", "segoeui.ttf"),
+    ("Times New Roman", "times.ttf"),
+    ("Georgia", "georgia.ttf"),
+    ("Arial", "arial.ttf"),
+    ("Verdana", "verdana.ttf"),
+    ("Consolas", "consola.ttf"),
+    ("Tahoma", "tahoma.ttf"),
+];
 
-pub fn has_fluent_icons() -> bool {
-    FLUENT_ICONS_LOADED.load(Ordering::Relaxed)
+fn fluent_flag_id() -> Id {
+    Id::new("anvilforge_fluent_icons_loaded")
+}
+
+fn preview_flag_id() -> Id {
+    Id::new("anvilforge_preview_fonts_loaded")
+}
+
+pub fn has_fluent_icons(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(fluent_flag_id()).unwrap_or(false))
+}
+
+/// Ayarlar sekmesi açıldığında 8 ortak belge yazı tipini bu `egui::Context` için tembel (lazy) yükler —
+/// başlangıç RAM'ini (59 MB) artırmadan canlı font önizlemesi sunar (sıfır CPU dönme döngüsü!).
+pub fn ensure_preview_fonts_loaded(ctx: &egui::Context) {
+    if ctx.data(|d| d.get_temp::<bool>(preview_flag_id()).unwrap_or(false)) {
+        return;
+    }
+    init_fonts_internal(ctx, true);
+    ctx.request_repaint();
+}
+
+pub fn preview_font_id(ctx: &egui::Context, family: &str, size: f32) -> FontId {
+    let sz = size.round().clamp(9.0, 28.0);
+    let key = format!("prev_{}", family.to_ascii_lowercase().replace(' ', "_"));
+    let fam = FontFamily::Name(key.into());
+    if ctx.fonts(|f| f.families().into_iter().any(|k| k == fam)) {
+        FontId::new(sz, fam)
+    } else {
+        FontId::new(sz, FontFamily::Proportional)
+    }
 }
 
 pub fn init_system_fonts(ctx: &egui::Context) {
+    init_fonts_internal(ctx, false);
+}
+
+fn init_fonts_internal(ctx: &egui::Context, include_previews: bool) {
     let mut defs = FontDefinitions::default();
     let fonts_dir = std::env::var_os("WINDIR")
         .map(|w| PathBuf::from(w).join("Fonts"))
@@ -111,7 +152,37 @@ pub fn init_system_fonts(ctx: &egui::Context) {
             }
         }
     }
-    FLUENT_ICONS_LOADED.store(loaded_icons, Ordering::Relaxed);
+    ctx.data_mut(|d| {
+        d.insert_temp(fluent_flag_id(), loaded_icons);
+        d.insert_temp(preview_flag_id(), include_previews);
+    });
+
+    if include_previews {
+        let mut fallback: Vec<String> = defs
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        if loaded_reg && !fallback.iter().any(|f| f == "ui_regular") {
+            fallback.insert(0, "ui_regular".to_string());
+        }
+        if defs.font_data.contains_key("ui_symbol") && !fallback.iter().any(|f| f == "ui_symbol") {
+            fallback.push("ui_symbol".to_string());
+        }
+        for &(label, file) in FORGE_DEFAULT_FONT_OPTIONS {
+            let key = format!("prev_{}", label.to_ascii_lowercase().replace(' ', "_"));
+            let mut chain = fallback.clone();
+            let p = fonts_dir.join(file);
+            if let Ok(bytes) = std::fs::read(&p) {
+                if bytes.len() > 4096 {
+                    defs.font_data
+                        .insert(key.clone(), Arc::new(FontData::from_owned(bytes)));
+                    chain.insert(0, key.clone());
+                }
+            }
+            defs.families.insert(FontFamily::Name(key.into()), chain);
+        }
+    }
 
     ctx.set_fonts(defs);
     // Sıfır ek GPU/RAM maliyetiyle tam piksel hizalı, keskin 1px kenarlıklar ve metinler

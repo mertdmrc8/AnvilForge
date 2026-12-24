@@ -39,7 +39,7 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let s = rect.width().min(rect.height());
     let c = Pos2::new(rect.center().x.round(), rect.center().y.round());
 
-    if crate::fonts::has_fluent_icons() {
+    if crate::fonts::has_fluent_icons(painter.ctx()) {
         let glyph_px = (s * 0.88).round().clamp(11.0, 24.0);
         painter.text(
             c,

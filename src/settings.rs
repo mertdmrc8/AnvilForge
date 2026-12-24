@@ -17,6 +17,7 @@ static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(1);
 #[serde(default)]
 pub struct ForgeSettings {
     pub theme: ThemeMode,
+    pub default_font: String,
     pub sync_theme_to_apps: bool,
     pub auto_check_updates: bool,
     pub minimize_on_launch: bool,
@@ -31,6 +32,7 @@ impl Default for ForgeSettings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Dark,
+            default_font: "Calibri".to_string(),
             sync_theme_to_apps: true,
             auto_check_updates: true,
             minimize_on_launch: false,
@@ -90,6 +92,9 @@ impl ForgeSettings {
     }
 
     pub fn save(&self) {
+        if cfg!(test) {
+            return;
+        }
         let path = Self::config_path();
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = write_file_atomic(&path, &json);
@@ -205,6 +210,54 @@ pub fn patch_theme_in_json_file(settings_path: &Path, theme: ThemeMode) -> Resul
         );
     }
 
+    let serialized = serde_json::to_string_pretty(&val)
+        .map_err(|e| format!("JSON serileştirme hatası: {}", e))?;
+    write_file_atomic(settings_path, &serialized)
+}
+
+/// Seçili varsayılan yazı tipini `AnvilWrite` (`default_font`) ve `AnvilGrid` (`default_font_name`)
+/// ayar dosyalarına atomik ve alan-korumalı olarak eşitler.
+pub fn sync_default_font_to_installed_apps(font_name: &str, installed_ids: &[AppId]) -> usize {
+    let root = local_app_data_root();
+    let mut synced = 0usize;
+    for (id, key) in [
+        (AppId::AnvilWrite, "default_font"),
+        (AppId::AnvilGrid, "default_font_name"),
+    ] {
+        let dir = root.join(id.name());
+        if !installed_ids.contains(&id) && !dir.exists() {
+            continue;
+        }
+        let path = dir.join("settings.json");
+        if patch_string_key_in_json_file(&path, key, font_name).is_ok() {
+            synced += 1;
+        }
+    }
+    synced
+}
+
+fn patch_string_key_in_json_file(
+    settings_path: &Path,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    let mut val = if settings_path.exists() {
+        let raw = fs::read_to_string(settings_path)
+            .map_err(|e| format!("Okuma hatası ({}): {}", settings_path.display(), e))?;
+        if raw.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
+                _ => return Err("Ayar dosyası geçerli JSON nesnesi değil.".to_string()),
+            }
+        }
+    } else {
+        serde_json::json!({})
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(key.to_string(), serde_json::Value::String(value.to_string()));
+    }
     let serialized = serde_json::to_string_pretty(&val)
         .map_err(|e| format!("JSON serileştirme hatası: {}", e))?;
     write_file_atomic(settings_path, &serialized)

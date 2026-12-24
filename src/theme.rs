@@ -12,6 +12,7 @@ pub enum ThemeMode {
     #[default]
     Dark,
     DarkGray,
+    #[serde(alias = "Colorful")]
     Light,
     White,
     Midnight,

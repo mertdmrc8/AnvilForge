@@ -629,6 +629,8 @@ impl AnvilForgeApp {
                     ));
                     if is_self_update {
                         self.update_queue.clear();
+                        self.allow_quit_from_tray = true;
+                        self.hidden_in_tray = false;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     } else {
                         launch_next_queued = true;
@@ -733,12 +735,14 @@ impl AnvilForgeApp {
             win_tray::hide_main_window();
         }
 
-        if self.hidden_in_tray
-            && self.settings.auto_check_updates
-            && self.last_bg_update_poll.elapsed().as_secs() >= 1800
-        {
-            self.last_bg_update_poll = Instant::now();
-            self.trigger_update_check(ctx);
+        if self.hidden_in_tray && self.settings.auto_check_updates {
+            if self.last_bg_update_poll.elapsed().as_secs() >= 1800 {
+                self.last_bg_update_poll = Instant::now();
+                self.trigger_update_check(ctx);
+            } else {
+                // Tepside gizliyken 30 dakikalık güncelleme kontrolünün uyuyakalmasını önler.
+                ctx.request_repaint_after(std::time::Duration::from_secs(60));
+            }
         }
     }
 
@@ -2646,6 +2650,106 @@ impl AnvilForgeApp {
                         n == 0,
                     ));
                 }
+            });
+
+        ui.add_space(12.0);
+
+        // 1b. Ortak Varsayılan Belge Yazı Tipi (Canlı Önizlemeli — AnvilWrite & AnvilGrid ile eşitlenir)
+        crate::fonts::ensure_preview_fonts_loaded(ctx);
+        Frame::new()
+            .fill(pal.card_bg)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                let inner_w = (avail_w - 34.0).max(200.0);
+                ui.set_width(inner_w);
+                ui.label(
+                    egui::RichText::new("Varsayılan Belge Yazı Tipi (AnvilWrite · AnvilGrid)")
+                        .font(bold_font(13.5))
+                        .color(pal.text_primary),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Her seçenek kendi gerçek yazı tipinde önizlenir; seçiminizi AnvilWrite ve AnvilGrid'e tek tıkla eşitleyebilirsiniz.",
+                    )
+                    .font(regular_font(11.0))
+                    .color(pal.text_muted),
+                );
+                ui.add_space(8.0);
+                let mut font_changed = false;
+                ui.horizontal_wrapped(|ui| {
+                    let sel_fid =
+                        crate::fonts::preview_font_id(ctx, &self.settings.default_font, 13.0);
+                    egui::ComboBox::from_id_salt("forge_default_font_combo")
+                        .width(210.0)
+                        .selected_text(
+                            egui::RichText::new(&self.settings.default_font).font(sel_fid),
+                        )
+                        .show_ui(ui, |ui| {
+                            for &(fname, _) in crate::fonts::FORGE_DEFAULT_FONT_OPTIONS {
+                                let fid = crate::fonts::preview_font_id(ctx, fname, 13.5);
+                                if ui
+                                    .selectable_value(
+                                        &mut self.settings.default_font,
+                                        fname.to_string(),
+                                        egui::RichText::new(format!("{}  (AaBb)", fname))
+                                            .font(fid),
+                                    )
+                                    .changed()
+                                {
+                                    font_changed = true;
+                                }
+                            }
+                        });
+                    if fluent_secondary_btn(ui, pal, "Uygulamalara Eşitle", 150.0).clicked() {
+                        let ids = self.installed_app_ids();
+                        let n = crate::settings::sync_default_font_to_installed_apps(
+                            &self.settings.default_font,
+                            &ids,
+                        );
+                        self.status_banner = Some((
+                            if n > 0 {
+                                format!(
+                                    "'{}' yazı tipi {} uygulamaya eşitlendi.",
+                                    self.settings.default_font, n
+                                )
+                            } else {
+                                "Eşitlenecek kurulu uygulama bulunamadı.".to_string()
+                            },
+                            n == 0,
+                        ));
+                    }
+                });
+                if font_changed {
+                    self.settings.save();
+                }
+                ui.add_space(8.0);
+                let prev_fid = crate::fonts::preview_font_id(ctx, &self.settings.default_font, 15.0);
+                Frame::new()
+                    .fill(pal.input_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Canlı Önizleme — {}",
+                                self.settings.default_font
+                            ))
+                            .font(regular_font(10.0))
+                            .color(pal.text_muted),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "AaBbCcÇçĞğİıÖöŞşÜü — Modern belge ve tablo tipografisi 0123456789",
+                            )
+                            .font(prev_fid)
+                            .color(pal.text_primary),
+                        );
+                    });
             });
 
         ui.add_space(12.0);

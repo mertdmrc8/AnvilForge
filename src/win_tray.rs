@@ -16,7 +16,7 @@ mod imp {
     use super::TrayCommand;
     use std::ffi::{c_void, OsStr};
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::mpsc::Sender;
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
@@ -247,6 +247,8 @@ mod imp {
         fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
         fn GetWindow(hwnd: Hwnd, u_cmd: u32) -> Hwnd;
         fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
+        fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn IsWindow(hwnd: Hwnd) -> i32;
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -354,17 +356,30 @@ mod imp {
         }
         let mut wpid: u32 = 0;
         GetWindowThreadProcessId(hwnd, &mut wpid);
-        if wpid == st.pid && GetWindow(hwnd, GW_OWNER) == 0 && GetWindowTextLengthW(hwnd) > 0 {
-            st.found = hwnd;
-            return 0;
+        if wpid == st.pid && GetWindow(hwnd, GW_OWNER) == 0 {
+            let len = GetWindowTextLengthW(hwnd);
+            if len > 0 {
+                let mut buf = vec![0u16; (len as usize).min(255) + 1];
+                let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                if got > 0 {
+                    let title = String::from_utf16_lossy(&buf[..got as usize]);
+                    if title.starts_with("Anvil Forge") {
+                        st.found = hwnd;
+                        return 0;
+                    }
+                }
+            }
         }
         1
     }
 
     fn find_main_window() -> Hwnd {
         let cached = MAIN_HWND_CACHE.load(Ordering::Relaxed);
-        if cached != 0 {
+        if cached != 0 && unsafe { IsWindow(cached) != 0 } {
             return cached;
+        }
+        if cached != 0 {
+            MAIN_HWND_CACHE.store(0, Ordering::Relaxed);
         }
         let mut search = MainWinSearch {
             pid: std::process::id(),
@@ -544,6 +559,7 @@ mod imp {
 
     pub struct SystemTrayHandle {
         hwnd: Arc<AtomicIsize>,
+        shutdown: Arc<AtomicBool>,
         shared: Arc<TrayShared>,
         join: Option<JoinHandle<()>>,
     }
@@ -551,6 +567,7 @@ mod imp {
     impl SystemTrayHandle {
         pub fn start(tx: Sender<TrayCommand>, ctx: egui::Context) -> Self {
             let hwnd_arc = Arc::new(AtomicIsize::new(0));
+            let shutdown_arc = Arc::new(AtomicBool::new(false));
             let shared = Arc::new(TrayShared {
                 tx,
                 ctx,
@@ -560,6 +577,7 @@ mod imp {
                 *g = Some(Arc::clone(&shared));
             }
             let hwnd_clone = Arc::clone(&hwnd_arc);
+            let shutdown_clone = Arc::clone(&shutdown_arc);
             let join = std::thread::spawn(move || unsafe {
                 let hinst = GetModuleHandleW(std::ptr::null());
                 let cls_name = to_wide("AnvilForgeTrayWndClass");
@@ -596,8 +614,13 @@ mod imp {
                 if hwnd == 0 {
                     return;
                 }
-                hwnd_clone.store(hwnd, Ordering::Relaxed);
-                TRAY_HWND_GLOBAL.store(hwnd, Ordering::Relaxed);
+                hwnd_clone.store(hwnd, Ordering::Release);
+                TRAY_HWND_GLOBAL.store(hwnd, Ordering::Release);
+                if shutdown_clone.load(Ordering::Acquire) {
+                    DestroyWindow(hwnd);
+                    TRAY_HWND_GLOBAL.store(0, Ordering::Release);
+                    return;
+                }
 
                 let icon = load_tray_icon(hinst);
                 TRAY_ICON_HANDLE.store(icon, Ordering::Relaxed);
@@ -621,6 +644,7 @@ mod imp {
 
             Self {
                 hwnd: hwnd_arc,
+                shutdown: shutdown_arc,
                 shared,
                 join: Some(join),
             }
@@ -641,7 +665,8 @@ mod imp {
 
     impl Drop for SystemTrayHandle {
         fn drop(&mut self) {
-            let h = self.hwnd.load(Ordering::Relaxed);
+            self.shutdown.store(true, Ordering::Release);
+            let h = self.hwnd.load(Ordering::Acquire);
             if h != 0 {
                 unsafe {
                     PostMessageW(h, WM_CLOSE, 0, 0);
