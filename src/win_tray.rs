@@ -1,25 +1,48 @@
 //! Saf Win32 Sistem Tepsisi (`Shell_NotifyIconW`), Windows Başlangıç Kayıt Defteri
 //! (`HKCU\...\Run\AnvilForge`) ve pencere gizle/göster yardımcıları (sıfır harici crate).
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use crate::catalog::AppId;
+use crate::updater::{RepoRelease, UpdateTarget};
+
 #[cfg_attr(test, allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
+pub struct TrayRuntimeState {
+    pub exe_paths: HashMap<AppId, PathBuf>,
+    pub installed_versions: HashMap<AppId, Option<String>>,
+    pub tray_enabled: bool,
+    pub hidden_in_tray: bool,
+    pub auto_check_updates: bool,
+}
+
+#[cfg_attr(test, allow(dead_code))]
+#[derive(Debug)]
 pub enum TrayCommand {
     ShowWindow,
-    NewGrid,
-    NewWrite,
-    CheckUpdates,
+    LaunchedFromTray {
+        app: AppId,
+        result: Result<(), String>,
+    },
+    ReleasesCheckedFromTray {
+        results: Vec<(UpdateTarget, Result<Option<RepoRelease>, String>)>,
+    },
     Quit,
 }
 
 #[cfg(all(windows, not(test)))]
 mod imp {
-    use super::TrayCommand;
+    use super::{TrayCommand, TrayRuntimeState};
+    use crate::catalog::{is_newer_version, launch_app, AppId};
+    use crate::updater::{fetch_latest_release, RepoRelease, UpdateTarget, CURRENT_VERSION};
     use std::ffi::{c_void, OsStr};
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
     use std::sync::mpsc::Sender;
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
+    use std::time::Instant;
 
     type Hwnd = isize;
     type Hinstance = isize;
@@ -35,15 +58,21 @@ mod imp {
     const KEY_QUERY_VALUE: u32 = 0x0001;
     const REG_SZ: u32 = 1;
 
+    const WM_NULL: u32 = 0x0000;
     const WM_DESTROY: u32 = 0x0002;
     const WM_CLOSE: u32 = 0x0010;
     const WM_COMMAND: u32 = 0x0111;
+    const WM_TIMER: u32 = 0x0113;
     const WM_APP: u32 = 0x8000;
     const WM_TRAY_ICON: u32 = WM_APP + 1;
     const WM_TRAY_BALLOON: u32 = WM_APP + 2;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
+
+    const TIMER_BG_UPDATE_ID: usize = 1;
+    const TIMER_BG_UPDATE_INTERVAL_MS: u32 = 60_000;
+    const BG_UPDATE_INTERVAL_SECS: u64 = 1800;
 
     const NIM_ADD: u32 = 0x0000_0000;
     const NIM_MODIFY: u32 = 0x0000_0001;
@@ -249,6 +278,9 @@ mod imp {
         fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
         fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn IsWindow(hwnd: Hwnd) -> i32;
+        fn RegisterWindowMessageW(lp_string: *const u16) -> u32;
+        fn SetTimer(hwnd: Hwnd, n_id_event: usize, u_elapse: u32, lp_timer_func: usize) -> usize;
+        fn KillTimer(hwnd: Hwnd, u_id_event: usize) -> i32;
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -433,11 +465,160 @@ mod imp {
     struct TrayShared {
         tx: Sender<TrayCommand>,
         ctx: egui::Context,
+        runtime: Arc<Mutex<TrayRuntimeState>>,
+        lifecycle: Arc<Mutex<(Hwnd, bool)>>,
         pending_balloon: Mutex<Option<(String, String)>>,
+        update_check_running: AtomicBool,
+        last_bg_check: Mutex<Instant>,
+    }
+
+    impl TrayShared {
+        fn post_balloon(&self, title: &str, body: &str) {
+            if let Ok(mut b) = self.pending_balloon.lock() {
+                *b = Some((title.to_string(), body.to_string()));
+            }
+            let h = {
+                let guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.1 {
+                    0
+                } else {
+                    guard.0
+                }
+            };
+            if h != 0 {
+                unsafe {
+                    PostMessageW(h, WM_TRAY_BALLOON, 0, 0);
+                }
+            }
+        }
     }
 
     static SHARED: Mutex<Option<Arc<TrayShared>>> = Mutex::new(None);
     static TRAY_ICON_HANDLE: AtomicIsize = AtomicIsize::new(0);
+    static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+
+    unsafe fn add_tray_icon(hwnd: Hwnd, icon: Hicon) {
+        let mut nid = NotifyIconDataW::default();
+        nid.hwnd = hwnd;
+        nid.u_id = 1;
+        nid.u_flags = NIF_MESSAGE | NIF_TIP | if icon != 0 { NIF_ICON } else { 0 };
+        nid.u_callback_message = WM_TRAY_ICON;
+        nid.h_icon = icon;
+        copy_wide_into(&mut nid.sz_tip, "Anvil Forge — Uygulama Başlatıcı");
+        Shell_NotifyIconW(NIM_ADD, &mut nid);
+    }
+
+    fn launch_app_from_tray(sh: Arc<TrayShared>, app: AppId) {
+        std::thread::spawn(move || {
+            let exe_opt = sh
+                .runtime
+                .lock()
+                .ok()
+                .and_then(|rt| rt.exe_paths.get(&app).cloned());
+            let result = match exe_opt {
+                Some(exe) => launch_app(&exe, None),
+                None => Err(format!(
+                    "{} kurulu değil — Uygulamalar sekmesinden tek tıkla kurabilirsiniz.",
+                    app.name()
+                )),
+            };
+            if let Err(ref err) = result {
+                sh.post_balloon("Anvil Forge", err);
+            }
+            let _ = sh
+                .tx
+                .send(TrayCommand::LaunchedFromTray { app, result });
+            sh.ctx.request_repaint();
+        });
+    }
+
+    fn spawn_tray_update_check(sh: Arc<TrayShared>, manual: bool) {
+        if sh.update_check_running.swap(true, Ordering::SeqCst) {
+            if manual {
+                sh.post_balloon("Anvil Forge", "Güncelleme denetimi zaten sürüyor...");
+            }
+            return;
+        }
+        if let Ok(mut last) = sh.last_bg_check.lock() {
+            *last = Instant::now();
+        }
+        std::thread::spawn(move || {
+            let targets = [
+                UpdateTarget::Forge,
+                UpdateTarget::App(AppId::AnvilGrid),
+                UpdateTarget::App(AppId::AnvilWrite),
+                UpdateTarget::App(AppId::AnvilPress),
+            ];
+            let mut handles = Vec::with_capacity(targets.len());
+            for target in targets {
+                handles.push(std::thread::spawn(move || {
+                    (target, fetch_latest_release(target))
+                }));
+            }
+            let mut results: Vec<(UpdateTarget, Result<Option<RepoRelease>, String>)> =
+                Vec::with_capacity(targets.len());
+            for h in handles {
+                if let Ok(pair) = h.join() {
+                    results.push(pair);
+                }
+            }
+
+            let installed_versions = sh
+                .runtime
+                .lock()
+                .map(|rt| rt.installed_versions.clone())
+                .unwrap_or_default();
+
+            let mut updates_found = 0usize;
+            let mut had_error = false;
+            for (target, res) in &results {
+                match (target, res) {
+                    (UpdateTarget::Forge, Ok(Some(rel))) => {
+                        if is_newer_version(CURRENT_VERSION, &rel.version) {
+                            updates_found += 1;
+                        }
+                    }
+                    (UpdateTarget::App(id), Ok(Some(rel))) => {
+                        if let Some(Some(cur_ver)) = installed_versions.get(id) {
+                            if is_newer_version(cur_ver, &rel.version) {
+                                updates_found += 1;
+                            }
+                        }
+                    }
+                    (_, Err(_)) => had_error = true,
+                    _ => {}
+                }
+            }
+
+            if updates_found > 0 {
+                sh.post_balloon(
+                    "Anvil Forge — Güncelleme Hazır",
+                    &format!(
+                        "{} yeni güncelleme mevcut. Yüklemek için tepsi simgesine tıklayın.",
+                        updates_found
+                    ),
+                );
+            } else if manual {
+                if had_error {
+                    sh.post_balloon(
+                        "Anvil Forge — Güncelleme",
+                        "Bazı uygulamalar için sürüm denetimi tamamlanamadı.",
+                    );
+                } else {
+                    sh.post_balloon(
+                        "Anvil Forge — Güncel",
+                        "Tüm Anvil uygulamaları güncel.",
+                    );
+                }
+            }
+
+            let _ = sh
+                .tx
+                .send(TrayCommand::ReleasesCheckedFromTray { results });
+            sh.ctx.request_repaint();
+            sh.update_check_running.store(false, Ordering::SeqCst);
+        });
+    }
 
     unsafe extern "system" fn tray_wnd_proc(
         hwnd: Hwnd,
@@ -445,6 +626,13 @@ mod imp {
         wparam: Wparam,
         lparam: Lparam,
     ) -> Lresult {
+        let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::SeqCst);
+        if tb_msg != 0 && msg == tb_msg {
+            let icon = TRAY_ICON_HANDLE.load(Ordering::SeqCst);
+            add_tray_icon(hwnd, icon);
+            return 0;
+        }
+
         match msg {
             WM_TRAY_ICON => {
                 let ev = (lparam as u32) & 0xFFFF;
@@ -484,6 +672,7 @@ mod imp {
                             hwnd,
                             std::ptr::null(),
                         );
+                        PostMessageW(hwnd, WM_NULL, 0, 0);
                         DestroyMenu(hmenu);
                     }
                 }
@@ -491,25 +680,60 @@ mod imp {
             }
             WM_COMMAND => {
                 let cmd_id = wparam & 0xFFFF;
-                let cmd = match cmd_id {
+                let shared_opt = SHARED.lock().ok().and_then(|g| g.clone());
+                match cmd_id {
                     CMD_SHOW => {
                         show_and_focus_main_window();
-                        Some(TrayCommand::ShowWindow)
+                        if let Some(sh) = shared_opt {
+                            let _ = sh.tx.send(TrayCommand::ShowWindow);
+                            sh.ctx.request_repaint();
+                        }
                     }
-                    CMD_GRID => Some(TrayCommand::NewGrid),
-                    CMD_WRITE => Some(TrayCommand::NewWrite),
-                    CMD_CHECK => Some(TrayCommand::CheckUpdates),
+                    CMD_GRID => {
+                        if let Some(sh) = shared_opt {
+                            launch_app_from_tray(sh, AppId::AnvilGrid);
+                        }
+                    }
+                    CMD_WRITE => {
+                        if let Some(sh) = shared_opt {
+                            launch_app_from_tray(sh, AppId::AnvilWrite);
+                        }
+                    }
+                    CMD_CHECK => {
+                        if let Some(sh) = shared_opt {
+                            spawn_tray_update_check(sh, true);
+                        }
+                    }
                     CMD_QUIT => {
                         show_and_focus_main_window();
-                        Some(TrayCommand::Quit)
-                    }
-                    _ => None,
-                };
-                if let Some(c) = cmd {
-                    if let Ok(guard) = SHARED.lock() {
-                        if let Some(ref sh) = *guard {
-                            let _ = sh.tx.send(c);
+                        if let Some(sh) = shared_opt {
+                            let _ = sh.tx.send(TrayCommand::Quit);
                             sh.ctx.request_repaint();
+                        }
+                    }
+                    _ => {}
+                }
+                0
+            }
+            WM_TIMER => {
+                if wparam == TIMER_BG_UPDATE_ID {
+                    if let Some(sh) = SHARED.lock().ok().and_then(|g| g.clone()) {
+                        let should_check = sh
+                            .runtime
+                            .lock()
+                            .map(|rt| {
+                                rt.tray_enabled && rt.hidden_in_tray && rt.auto_check_updates
+                            })
+                            .unwrap_or(false);
+                        if should_check {
+                            let due = sh
+                                .last_bg_check
+                                .lock()
+                                .map(|t| t.elapsed().as_secs() >= BG_UPDATE_INTERVAL_SECS)
+                                .unwrap_or(false);
+                            if due {
+                                spawn_tray_update_check(sh, false);
+                            }
                         }
                     }
                 }
@@ -533,6 +757,7 @@ mod imp {
                 0
             }
             WM_CLOSE => {
+                KillTimer(hwnd, TIMER_BG_UPDATE_ID);
                 let mut nid = NotifyIconDataW::default();
                 nid.hwnd = hwnd;
                 nid.u_id = 1;
@@ -541,7 +766,7 @@ mod imp {
                 0
             }
             WM_DESTROY => {
-                let ico = TRAY_ICON_HANDLE.swap(0, Ordering::Relaxed);
+                let ico = TRAY_ICON_HANDLE.swap(0, Ordering::SeqCst);
                 if ico != 0 {
                     DestroyIcon(ico);
                 }
@@ -574,27 +799,36 @@ mod imp {
     }
 
     pub struct SystemTrayHandle {
-        hwnd: Arc<AtomicIsize>,
-        shutdown: Arc<AtomicBool>,
+        lifecycle: Arc<Mutex<(Hwnd, bool)>>,
         shared: Arc<TrayShared>,
         join: Option<JoinHandle<()>>,
     }
 
     impl SystemTrayHandle {
-        pub fn start(tx: Sender<TrayCommand>, ctx: egui::Context) -> Self {
-            let hwnd_arc = Arc::new(AtomicIsize::new(0));
-            let shutdown_arc = Arc::new(AtomicBool::new(false));
+        pub fn start(
+            tx: Sender<TrayCommand>,
+            ctx: egui::Context,
+            runtime: Arc<Mutex<TrayRuntimeState>>,
+        ) -> Self {
+            let lifecycle = Arc::new(Mutex::new((0 as Hwnd, false)));
             let shared = Arc::new(TrayShared {
                 tx,
                 ctx,
+                runtime,
+                lifecycle: Arc::clone(&lifecycle),
                 pending_balloon: Mutex::new(None),
+                update_check_running: AtomicBool::new(false),
+                last_bg_check: Mutex::new(Instant::now()),
             });
             if let Ok(mut g) = SHARED.lock() {
                 *g = Some(Arc::clone(&shared));
             }
-            let hwnd_clone = Arc::clone(&hwnd_arc);
-            let shutdown_clone = Arc::clone(&shutdown_arc);
+            let lifecycle_clone = Arc::clone(&lifecycle);
             let join = std::thread::spawn(move || unsafe {
+                let tb_name = to_wide("TaskbarCreated");
+                let tb_msg = RegisterWindowMessageW(tb_name.as_ptr());
+                TASKBAR_CREATED_MSG.store(tb_msg, Ordering::SeqCst);
+
                 let hinst = GetModuleHandleW(std::ptr::null());
                 let cls_name = to_wide("AnvilForgeTrayWndClass");
                 let wc = WndClassExW {
@@ -630,62 +864,64 @@ mod imp {
                 if hwnd == 0 {
                     return;
                 }
-                hwnd_clone.store(hwnd, Ordering::Release);
-                TRAY_HWND_GLOBAL.store(hwnd, Ordering::Release);
-                if shutdown_clone.load(Ordering::Acquire) {
+
+                let should_abort = {
+                    let mut guard = lifecycle_clone.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.1 {
+                        true
+                    } else {
+                        guard.0 = hwnd;
+                        false
+                    }
+                };
+                if should_abort {
                     DestroyWindow(hwnd);
-                    TRAY_HWND_GLOBAL.store(0, Ordering::Release);
                     return;
                 }
+                TRAY_HWND_GLOBAL.store(hwnd, Ordering::SeqCst);
 
                 let icon = load_tray_icon(hinst);
-                TRAY_ICON_HANDLE.store(icon, Ordering::Relaxed);
-
-                let mut nid = NotifyIconDataW::default();
-                nid.hwnd = hwnd;
-                nid.u_id = 1;
-                nid.u_flags = NIF_MESSAGE | NIF_TIP | if icon != 0 { NIF_ICON } else { 0 };
-                nid.u_callback_message = WM_TRAY_ICON;
-                nid.h_icon = icon;
-                copy_wide_into(&mut nid.sz_tip, "Anvil Forge — Uygulama Başlatıcı");
-                Shell_NotifyIconW(NIM_ADD, &mut nid);
+                TRAY_ICON_HANDLE.store(icon, Ordering::SeqCst);
+                add_tray_icon(hwnd, icon);
+                SetTimer(hwnd, TIMER_BG_UPDATE_ID, TIMER_BG_UPDATE_INTERVAL_MS, 0);
 
                 let mut msg: Msg = std::mem::zeroed();
                 while GetMessageW(&mut msg, 0, 0, 0) > 0 {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-                TRAY_HWND_GLOBAL.store(0, Ordering::Relaxed);
+
+                {
+                    let mut guard = lifecycle_clone.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.0 = 0;
+                }
+                TRAY_HWND_GLOBAL.store(0, Ordering::SeqCst);
             });
 
             Self {
-                hwnd: hwnd_arc,
-                shutdown: shutdown_arc,
+                lifecycle,
                 shared,
                 join: Some(join),
             }
         }
 
         pub fn show_balloon(&self, title: &str, body: &str) {
-            if let Ok(mut b) = self.shared.pending_balloon.lock() {
-                *b = Some((title.to_string(), body.to_string()));
-            }
-            let h = self.hwnd.load(Ordering::Relaxed);
-            if h != 0 {
-                unsafe {
-                    PostMessageW(h, WM_TRAY_BALLOON, 0, 0);
-                }
-            }
+            self.shared.post_balloon(title, body);
         }
     }
 
     impl Drop for SystemTrayHandle {
         fn drop(&mut self) {
-            self.shutdown.store(true, Ordering::Release);
-            let h = self.hwnd.load(Ordering::Acquire);
-            if h != 0 {
+            let hwnd_to_close = {
+                let mut guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                guard.1 = true;
+                let h = guard.0;
+                guard.0 = 0;
+                h
+            };
+            if hwnd_to_close != 0 {
                 unsafe {
-                    PostMessageW(h, WM_CLOSE, 0, 0);
+                    PostMessageW(hwnd_to_close, WM_CLOSE, 0, 0);
                 }
             }
             if let Some(j) = self.join.take() {
@@ -700,8 +936,9 @@ mod imp {
 
 #[cfg(any(not(windows), test))]
 mod imp {
-    use super::TrayCommand;
+    use super::{TrayCommand, TrayRuntimeState};
     use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Mutex};
 
     pub fn set_windows_autostart(_enable: bool) -> Result<(), String> {
         Ok(())
@@ -716,7 +953,11 @@ mod imp {
 
     pub struct SystemTrayHandle;
     impl SystemTrayHandle {
-        pub fn start(_tx: Sender<TrayCommand>, _ctx: egui::Context) -> Self {
+        pub fn start(
+            _tx: Sender<TrayCommand>,
+            _ctx: egui::Context,
+            _runtime: Arc<Mutex<TrayRuntimeState>>,
+        ) -> Self {
             Self
         }
         pub fn show_balloon(&self, _title: &str, _body: &str) {}

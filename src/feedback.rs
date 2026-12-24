@@ -172,36 +172,71 @@ pub fn build_feedback_markdown(
 }
 
 /// Seçili Anvil uygulaması için ön-doldurulmuş, yüzde-kodlu GitHub Issue URL'si oluşturur.
+/// Başlığı 180 karakterle, son yüzde-kodlu URL uzunluğunu ise kesinlikle `<= 2000` baytla sınırlar.
 pub fn build_github_issue_url(
     draft: &FeedbackDraft,
     sys: Option<&SystemDiagnosticSnapshot>,
 ) -> String {
+    const MAX_ENCODED_URL_BYTES: usize = 2000;
+    const MAX_TITLE_CHARS: usize = 180;
+    const TRUNCATED_SUFFIX: &str = "\n\n... (devamı için 'Raporu Kopyala' kullanın)";
+
     let repo = draft.target_app.github_repo();
     let raw_title = draft.title.trim();
-    let issue_title = if raw_title.is_empty() {
+    let full_title = if raw_title.is_empty() {
         format!("[{}] ", draft.category.label_tr())
     } else {
         format!("[{}] {}", draft.category.label_tr(), raw_title)
     };
+    let mut issue_title: String = full_title.chars().take(MAX_TITLE_CHARS).collect();
 
+    let base_prefix = format!(
+        "https://github.com/{}/{}/issues/new?title=",
+        GITHUB_OWNER, repo
+    );
+    let label_part = format!(
+        "&labels={}&body=",
+        percent_encode_query(draft.category.github_label())
+    );
+    let enc_suffix = percent_encode_query(TRUNCATED_SUFFIX);
+
+    let mut enc_title = percent_encode_query(&issue_title);
+    let max_title_encoded = MAX_ENCODED_URL_BYTES
+        .saturating_sub(base_prefix.len() + label_part.len() + enc_suffix.len() + 32);
+    while enc_title.len() > max_title_encoded && !issue_title.is_empty() {
+        issue_title.pop();
+        enc_title = percent_encode_query(&issue_title);
+    }
+
+    let prefix = format!("{}{}{}", base_prefix, enc_title, label_part);
     let full_body = build_feedback_markdown(draft, sys);
-    // Win32 ShellExecuteW ve tarayıcı URL uzunluk sınırını aşmamak için güvenli kırpma
-    let body_trimmed: String = if full_body.chars().count() > 2800 {
-        let mut s: String = full_body.chars().take(2760).collect();
-        s.push_str("\n\n...(kısaltıldı)");
-        s
-    } else {
-        full_body
-    };
+    let enc_full_body = percent_encode_query(&full_body);
+    if prefix.len() + enc_full_body.len() <= MAX_ENCODED_URL_BYTES {
+        return format!("{}{}", prefix, enc_full_body);
+    }
 
-    format!(
-        "https://github.com/{}/{}/issues/new?title={}&labels={}&body={}",
-        GITHUB_OWNER,
-        repo,
-        percent_encode_query(&issue_title),
-        percent_encode_query(draft.category.github_label()),
-        percent_encode_query(&body_trimmed),
-    )
+    let max_body_encoded = MAX_ENCODED_URL_BYTES.saturating_sub(prefix.len());
+    if enc_suffix.len() >= max_body_encoded {
+        return prefix;
+    }
+
+    let content_budget = max_body_encoded - enc_suffix.len();
+    let mut end_byte = full_body.len().min(content_budget);
+    while end_byte > 0 && !full_body.is_char_boundary(end_byte) {
+        end_byte -= 1;
+    }
+    let mut enc_part = percent_encode_query(&full_body[..end_byte]);
+    while enc_part.len() > content_budget && end_byte > 0 {
+        let excess = enc_part.len() - content_budget;
+        let step = (excess / 6).max(1);
+        end_byte = end_byte.saturating_sub(step);
+        while end_byte > 0 && !full_body.is_char_boundary(end_byte) {
+            end_byte -= 1;
+        }
+        enc_part = percent_encode_query(&full_body[..end_byte]);
+    }
+
+    format!("{}{}{}", prefix, enc_part, enc_suffix)
 }
 
 /// Çalışan Windows sürümünü güvenli biçimde algılar (yasaklı marka ibaresi içermez).

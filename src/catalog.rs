@@ -8,12 +8,6 @@ use std::process::Command;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AppId {
     AnvilGrid,
@@ -326,10 +320,52 @@ pub fn fuzzy_match_score(haystack: &str, query: &str) -> Option<i32> {
     None
 }
 
-/// Windows dosya yolu tekilleştirme anahtarı (Unicode küçük harf + `\` normalizasyonu).
+/// Windows NTFS değişmez (invariant) dosya yolu tekilleştirme anahtarı:
+/// `/` → `\` dönüştürür, `\\?\` önekini temizler, sondaki `\` ayırıcıyı (sürücü kökü `C:\` hariç)
+/// kırpar ve ASCII `a..=z` → `A..=Z` dahil 1:1 değişmez büyük harf katlaması uygular
+/// (Türkçe `'ı'` U+0131 ve `'İ'` U+0130 karakterlerini ASCII `'I'`/`'i'` karakterlerinden ayrı tutar).
 pub fn normalize_path_key(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('/', "\\");
-    fold_turkish_search(&raw)
+    let mut raw = path.to_string_lossy().replace('/', "\\");
+    if raw.len() >= 8 && raw.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
+        raw = format!(r"\\{}", &raw[8..]);
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        raw = rest.to_string();
+    }
+
+    let had_trailing_sep = raw.ends_with('\\');
+    let trimmed = raw.trim_end_matches('\\');
+    let normalized = if trimmed.is_empty() {
+        if had_trailing_sep {
+            "\\".to_string()
+        } else {
+            String::new()
+        }
+    } else if had_trailing_sep
+        && trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        format!("{}\\", trimmed)
+    } else {
+        trimmed.to_string()
+    };
+
+    let mut out = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        match ch {
+            'a'..='z' => out.push(ch.to_ascii_uppercase()),
+            '\u{0130}' | '\u{0131}' => out.push(ch),
+            other => {
+                let mut up = other.to_uppercase();
+                if let (Some(c1), None) = (up.next(), up.next()) {
+                    out.push(c1);
+                } else {
+                    out.push(other);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Dosya uzantısına göre hangi Anvil uygulamasının açacağını belirler.
@@ -505,24 +541,104 @@ pub fn launch_app_with_args<S: AsRef<std::ffi::OsStr>>(
         .map_err(|e| format!("Uygulama başlatılamadı: {}", e))
 }
 
-/// Dosyayı Windows Gezgini'nde seçili olarak gösterir (boşluk/virgül güvenli ayrı argümanlarla).
+#[cfg(windows)]
+fn normalize_win32_shell_path(path: &Path) -> String {
+    let mut s = path.to_string_lossy().replace('/', "\\");
+    if s.len() >= 8 && s.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
+        let stripped = format!(r"\\{}", &s[8..]);
+        if stripped.chars().count() < 260 {
+            s = stripped;
+        }
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest.chars().count() < 260 {
+            s = rest.to_string();
+        }
+    }
+    let had_trailing_sep = s.ends_with('\\');
+    let trimmed = s.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        if had_trailing_sep {
+            "\\".to_string()
+        } else {
+            String::new()
+        }
+    } else if had_trailing_sep
+        && trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        format!("{}\\", trimmed)
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Dosyayı Windows Gezgini'nde seçili olarak gösterir (virgül/boşluk/eğik çizgi güvenli Win32 PIDL API).
 pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("explorer.exe");
+        use std::ffi::{c_void, OsStr};
+        use std::os::windows::ffi::OsStrExt;
+
         if path.is_file() {
-            cmd.arg("/select,").arg(path);
+            const COINIT_APARTMENTTHREADED: u32 = 0x2;
+            const S_OK: i32 = 0;
+            const S_FALSE: i32 = 1;
+
+            #[link(name = "ole32")]
+            extern "system" {
+                fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+                fn CoUninitialize();
+            }
+
+            #[link(name = "shell32")]
+            extern "system" {
+                fn ILCreateFromPathW(psz_path: *const u16) -> *mut c_void;
+                fn ILFree(pidl: *mut c_void);
+                fn SHOpenFolderAndSelectItems(
+                    pidl_folder: *const c_void,
+                    cidl: u32,
+                    apidl: *const *const c_void,
+                    dw_flags: u32,
+                ) -> i32;
+            }
+
+            let norm = normalize_win32_shell_path(path);
+            let wide: Vec<u16> = OsStr::new(&norm)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+
+            unsafe {
+                let hr_co = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+                let need_uninit = hr_co == S_OK || hr_co == S_FALSE;
+                let pidl = ILCreateFromPathW(wide.as_ptr());
+                let res = if !pidl.is_null() {
+                    let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+                    ILFree(pidl);
+                    if hr >= 0 {
+                        Ok(())
+                    } else {
+                        Err(format!("Gezgin açılamadı (HRESULT: 0x{:08X})", hr as u32))
+                    }
+                } else {
+                    Err(format!(
+                        "Dosya yolu Gezgin için çözümlenemedi: {}",
+                        path.display()
+                    ))
+                };
+                if need_uninit {
+                    CoUninitialize();
+                }
+                res
+            }
         } else if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
-            cmd.arg(parent);
+            open_folder(parent)
         } else if path.is_dir() {
-            cmd.arg(path);
+            open_folder(path)
         } else {
-            return Err(format!("Klasör bulunamadı: {}", path.display()));
+            Err(format!("Klasör bulunamadı: {}", path.display()))
         }
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Gezgin açılamadı: {}", e))
     }
     #[cfg(not(windows))]
     {
@@ -531,19 +647,52 @@ pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Bir klasörü Windows Gezgini'nde açar.
+/// Bir klasörü Windows Gezgini'nde doğrudan Win32 `ShellExecuteW("open", ...)` ile açar.
 pub fn open_folder(dir: &Path) -> Result<(), String> {
     if !dir.is_dir() {
         return Err(format!("Klasör mevcut değil: {}", dir.display()));
     }
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("explorer.exe");
-        cmd.arg(dir);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Klasör açılamadı: {}", e))
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        let norm = normalize_win32_shell_path(dir);
+        let op: Vec<u16> = OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let target: Vec<u16> = OsStr::new(&norm)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let res = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        if res > 32 {
+            Ok(())
+        } else {
+            Err(format!("Klasör açılamadı (Win32 hata kodu: {})", res))
+        }
     }
     #[cfg(not(windows))]
     {

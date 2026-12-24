@@ -1829,7 +1829,7 @@ fn test_v170_file_preview_diagnostics_cache_clean_and_autostart() {
 
 #[test]
 fn test_v180_bridge_live_vs_previous_session_preview_and_clear() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.2");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.3");
 
     let forbidden = [
         "anvil office suite",
@@ -2066,7 +2066,7 @@ fn test_v182_round5_security_utf8_pdf_cache_and_shortcuts() {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.2");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.3");
 
     let tmp = tempfile::tempdir().unwrap();
 
@@ -2497,5 +2497,155 @@ fn test_v182_round5_security_utf8_pdf_cache_and_shortcuts() {
         def_r.max.x <= 642.0,
         "Dar Varsayılan Programlar kartı taştı: {:?}",
         def_r
+    );
+}
+
+#[test]
+fn test_v183_round6_path_key_atomic_corrupt_bak_and_encoded_url_cap() {
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.3");
+
+    // ---------------------------------------------------------------------
+    // 1. P1 #3: Windows NTFS değişmez `normalize_path_key`
+    // ---------------------------------------------------------------------
+    assert_eq!(
+        normalize_path_key(Path::new(r"C:\Users\Bilgi_Islem_2\Invoice.xlsx")),
+        normalize_path_key(Path::new(r"c:\users\bilgi_islem_2\invoice.xlsx")),
+        "ASCII büyük/küçük I/i eşleşmeli!"
+    );
+    assert_eq!(
+        normalize_path_key(Path::new(r"C:\Work\")),
+        normalize_path_key(Path::new(r"C:\Work")),
+        "Sondaki ters eğik çizgi temizlenmeli!"
+    );
+    assert_eq!(
+        normalize_path_key(Path::new(r"\\?\C:\Work\")),
+        normalize_path_key(Path::new(r"C:\Work")),
+        "Verbatim \\\\?\\ öneki temizlenmeli!"
+    );
+    assert_eq!(
+        normalize_path_key(Path::new(r"C:\")),
+        r"C:\",
+        "Sürücü kökü C:\\ korunmalı!"
+    );
+    assert_eq!(
+        normalize_path_key(Path::new("c:///")),
+        r"C:\",
+        "Sürücü kökü eğik çizgileri C:\\ olarak normalize edilmeli!"
+    );
+    assert_ne!(
+        normalize_path_key(Path::new(r"C:\Temp\Işık.docx")),
+        normalize_path_key(Path::new(r"C:\Temp\ışık.docx")),
+        "NTFS'de Işık.docx ve ışık.docx farklı dosyalardır!"
+    );
+    assert_ne!(
+        normalize_path_key(Path::new("Işık.docx")),
+        normalize_path_key(Path::new("ışık.docx")),
+        "Işık.docx != ışık.docx olmalı!"
+    );
+    assert_ne!(
+        normalize_path_key(Path::new("İstanbul.docx")),
+        normalize_path_key(Path::new("istanbul.docx")),
+        "İstanbul.docx != istanbul.docx olmalı!"
+    );
+
+    // ---------------------------------------------------------------------
+    // 2. P1 #1: Gerçek atomik `write_file_atomic` (Win32 MoveFileExW)
+    // ---------------------------------------------------------------------
+    let tmp = tempfile::tempdir().unwrap();
+    let atomic_target = tmp.path().join("atomic_settings.json");
+    crate::settings::write_file_atomic(&atomic_target, r#"{"v":1}"#).unwrap();
+    assert_eq!(std::fs::read_to_string(&atomic_target).unwrap(), r#"{"v":1}"#);
+    crate::settings::write_file_atomic(&atomic_target, r#"{"v":2,"tr":"Şğüöçİı"}"#).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&atomic_target).unwrap(),
+        r#"{"v":2,"tr":"Şğüöçİı"}"#
+    );
+    let leftover_tmps: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "Atomik kayıt sonrasında geçici .tmp dosyası kalmamalı!"
+    );
+
+    // ---------------------------------------------------------------------
+    // 3. P2 #7: `build_github_issue_url` — 3000+ karakter Türkçe raporda <= 2000 bayt sınır
+    // ---------------------------------------------------------------------
+    let long_turkish_desc = "Şğüöçİı — 3000 karakterlik ayrıntılı Türkçe hata raporu adımı. ".repeat(55);
+    assert!(long_turkish_desc.chars().count() >= 3000);
+    let long_title = "Çökme raporu: Çok uzun Türkçe başlık metni Şğüöçİı ".repeat(6);
+    assert!(long_title.chars().count() > 180);
+
+    let draft = FeedbackDraft {
+        open: true,
+        target_app: FeedbackTargetApp::AnvilForge,
+        category: FeedbackCategory::Bug,
+        title: long_title,
+        description: long_turkish_desc,
+        include_system_info: true,
+        inline_notice: None,
+    };
+    let diag = crate::feedback::SystemDiagnosticSnapshot {
+        forge_version: crate::updater::CURRENT_VERSION.to_string(),
+        grid_version: "v9.0.0".to_string(),
+        write_version: "v4.0.0".to_string(),
+        press_version: "v1.5.0".to_string(),
+        os_info: "Windows 11 (x86_64)".to_string(),
+        ram_mb: 38,
+        active_theme: "Koyu".to_string(),
+        gpu_multisampling: 0,
+    };
+
+    let url = build_github_issue_url(&draft, Some(&diag));
+    assert!(
+        url.len() <= 2000,
+        "Yüzde-kodlu GitHub issue URL uzunluğu 2000 baytı aştı: {} bayt",
+        url.len()
+    );
+    assert!(url.starts_with("https://github.com/mertdmrc8/AnvilForge/issues/new?title="));
+    assert!(validate_external_url(&url).is_ok());
+    let expected_suffix_enc =
+        crate::feedback::percent_encode_query("... (devamı için 'Raporu Kopyala' kullanın)");
+    assert!(
+        url.ends_with(&expected_suffix_enc),
+        "Kısaltılan URL sonunda Türkçe yönlendirme eki yer almalı!"
+    );
+
+    // ---------------------------------------------------------------------
+    // 4. P2 #8: Bozuk `settings.json` varsayılana dönmeden önce `.corrupt.*.bak` yedeği alır
+    // ---------------------------------------------------------------------
+    let corrupt_dir = tmp.path().join("corrupt_cfg_case");
+    std::fs::create_dir_all(&corrupt_dir).unwrap();
+    let corrupt_path = corrupt_dir.join("settings.json");
+    let corrupt_payload = "{bozuk_json_kullanici_verisi: [1, 2,";
+    std::fs::write(&corrupt_path, corrupt_payload).unwrap();
+
+    let loaded = ForgeSettings::load_from_path(&corrupt_path);
+    assert_eq!(loaded, ForgeSettings::default());
+
+    let backups: Vec<PathBuf> = std::fs::read_dir(&corrupt_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            name.starts_with("settings.json.corrupt.") && name.ends_with(".bak")
+        })
+        .collect();
+    assert_eq!(
+        backups.len(),
+        1,
+        "Bozuk settings.json için tam 1 adet .corrupt.*.bak yedeği oluşturulmalı! bulunan={:?}",
+        backups
+    );
+    assert_eq!(
+        std::fs::read_to_string(&backups[0]).unwrap(),
+        corrupt_payload,
+        "Yedek dosyası orijinal bozuk içeriği aynen korumalı!"
     );
 }

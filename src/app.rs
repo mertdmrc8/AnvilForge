@@ -9,6 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use egui::{
@@ -55,7 +56,7 @@ use crate::updater::{
     ForgeBgEvent, RepoRelease, UpdateTarget, CURRENT_VERSION,
 };
 use crate::win_chrome;
-use crate::win_tray::{self, SystemTrayHandle, TrayCommand};
+use crate::win_tray::{self, SystemTrayHandle, TrayCommand, TrayRuntimeState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NavTab {
@@ -184,7 +185,6 @@ pub struct AnvilForgeApp {
 
     pub ram_mb: f64,
     last_ram_poll: Instant,
-    last_bg_update_poll: Instant,
     applied_theme: Option<ThemeMode>,
 
     bg_tx: Sender<ForgeBgEvent>,
@@ -192,6 +192,7 @@ pub struct AnvilForgeApp {
 
     tray_tx: Sender<TrayCommand>,
     tray_rx: Receiver<TrayCommand>,
+    tray_runtime: Arc<Mutex<TrayRuntimeState>>,
     tray_handle: Option<SystemTrayHandle>,
     pub allow_quit_from_tray: bool,
     pub hidden_in_tray: bool,
@@ -266,8 +267,18 @@ impl AnvilForgeApp {
 
         let (bg_tx, bg_rx) = mpsc::channel();
         let (tray_tx, tray_rx) = mpsc::channel();
+        let tray_runtime = Arc::new(Mutex::new(TrayRuntimeState {
+            tray_enabled: settings.minimize_to_tray,
+            hidden_in_tray: false,
+            auto_check_updates: settings.auto_check_updates,
+            ..Default::default()
+        }));
         let tray_handle = if !cfg!(test) && settings.minimize_to_tray {
-            Some(SystemTrayHandle::start(tray_tx.clone(), ctx.clone()))
+            Some(SystemTrayHandle::start(
+                tray_tx.clone(),
+                ctx.clone(),
+                Arc::clone(&tray_runtime),
+            ))
         } else {
             None
         };
@@ -309,12 +320,12 @@ impl AnvilForgeApp {
             cache_clean_status: None,
             ram_mb: read_rss_mb(),
             last_ram_poll: Instant::now(),
-            last_bg_update_poll: Instant::now(),
             applied_theme: None,
             bg_tx,
             bg_rx,
             tray_tx,
             tray_rx,
+            tray_runtime,
             tray_handle,
             allow_quit_from_tray: false,
             hidden_in_tray: false,
@@ -352,20 +363,40 @@ impl AnvilForgeApp {
         app
     }
 
+    fn sync_tray_runtime_state(&self) {
+        if let Ok(mut rt) = self.tray_runtime.lock() {
+            rt.exe_paths.clear();
+            rt.installed_versions.clear();
+            for entry in &self.apps {
+                if let Some(ref inst) = entry.installed {
+                    rt.exe_paths.insert(entry.id, inst.exe_path.clone());
+                    rt.installed_versions.insert(entry.id, inst.version.clone());
+                }
+            }
+            rt.tray_enabled = self.settings.minimize_to_tray;
+            rt.hidden_in_tray = self.hidden_in_tray;
+            rt.auto_check_updates = self.settings.auto_check_updates;
+        }
+    }
+
     fn sync_tray_handle(&mut self, ctx: &egui::Context) {
         if cfg!(test) {
+            self.sync_tray_runtime_state();
             return;
         }
         if self.settings.minimize_to_tray {
+            self.sync_tray_runtime_state();
             if self.tray_handle.is_none() {
                 self.tray_handle = Some(SystemTrayHandle::start(
                     self.tray_tx.clone(),
                     ctx.clone(),
+                    Arc::clone(&self.tray_runtime),
                 ));
             }
         } else {
             self.tray_handle = None;
             self.hidden_in_tray = false;
+            self.sync_tray_runtime_state();
         }
     }
 
@@ -523,6 +554,7 @@ impl AnvilForgeApp {
             self.grid_bridge = read_grid_bridge_summary();
             self.anvilgrid_running = is_anvilgrid_running();
         }
+        self.sync_tray_runtime_state();
     }
 
     pub fn bridge_session_state(&self) -> BridgeSessionState {
@@ -1247,6 +1279,7 @@ impl AnvilForgeApp {
                         self.update_queue.clear();
                         self.allow_quit_from_tray = true;
                         self.hidden_in_tray = false;
+                        self.sync_tray_runtime_state();
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     } else {
                         launch_next_queued = true;
@@ -1327,6 +1360,7 @@ impl AnvilForgeApp {
                         self.update_queue.clear();
                         self.allow_quit_from_tray = true;
                         self.hidden_in_tray = false;
+                        self.sync_tray_runtime_state();
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     } else {
                         launch_next_queued = true;
@@ -1370,6 +1404,7 @@ impl AnvilForgeApp {
             self.pending_start_minimized = false;
             if self.settings.minimize_to_tray {
                 self.hidden_in_tray = true;
+                self.sync_tray_runtime_state();
                 win_tray::hide_main_window();
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -1380,20 +1415,57 @@ impl AnvilForgeApp {
             match cmd {
                 TrayCommand::ShowWindow => {
                     self.hidden_in_tray = false;
+                    self.sync_tray_runtime_state();
                     win_tray::show_and_focus_main_window();
                 }
-                TrayCommand::NewGrid => {
-                    self.launch_app_by_id(ctx, AppId::AnvilGrid, None);
-                }
-                TrayCommand::NewWrite => {
-                    self.launch_app_by_id(ctx, AppId::AnvilWrite, None);
-                }
-                TrayCommand::CheckUpdates => {
-                    self.trigger_update_check(ctx);
+                TrayCommand::LaunchedFromTray { app, result } => match result {
+                    Ok(()) => {
+                        self.status_banner = Some((format!("{} başlatıldı.", app.name()), false));
+                    }
+                    Err(err) => {
+                        self.status_banner = Some((err, true));
+                    }
+                },
+                TrayCommand::ReleasesCheckedFromTray { results } => {
+                    let mut had_err = false;
+                    for (target, res) in results {
+                        match (target, res) {
+                            (UpdateTarget::Forge, Ok(rel)) => {
+                                self.forge_latest = rel;
+                            }
+                            (UpdateTarget::App(id), Ok(Some(rel))) => {
+                                if let Some(e) = self.app_entry_mut(id) {
+                                    e.latest_version = Some(rel.version);
+                                    e.latest_download_url = rel.download_url;
+                                    e.latest_is_setup = rel.is_setup_installer;
+                                    e.latest_html_url = Some(rel.html_url);
+                                }
+                            }
+                            (UpdateTarget::App(_), Ok(None)) => {}
+                            (_, Err(err)) => {
+                                had_err = true;
+                                self.status_banner = Some((
+                                    format!("{} denetlenemedi: {}", target.display_name(), err),
+                                    true,
+                                ));
+                            }
+                        }
+                    }
+                    if !had_err {
+                        let upd = self.total_update_count();
+                        if upd == 0 {
+                            self.status_banner =
+                                Some(("Tüm uygulamalar güncel.".to_string(), false));
+                        } else {
+                            self.status_banner =
+                                Some((format!("{} yeni güncelleme bulundu.", upd), false));
+                        }
+                    }
                 }
                 TrayCommand::Quit => {
                     self.allow_quit_from_tray = true;
                     self.hidden_in_tray = false;
+                    self.sync_tray_runtime_state();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -1405,17 +1477,8 @@ impl AnvilForgeApp {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hidden_in_tray = true;
+            self.sync_tray_runtime_state();
             win_tray::hide_main_window();
-        }
-
-        if self.hidden_in_tray && self.settings.auto_check_updates {
-            if self.last_bg_update_poll.elapsed().as_secs() >= 1800 {
-                self.last_bg_update_poll = Instant::now();
-                self.trigger_update_check(ctx);
-            } else {
-                // Tepside gizliyken 30 dakikalık güncelleme kontrolünün uyuyakalmasını önler.
-                ctx.request_repaint_after(std::time::Duration::from_secs(60));
-            }
         }
     }
 
@@ -4337,7 +4400,10 @@ impl AnvilForgeApp {
                 if cb1.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                changed |= cb1.changed();
+                if cb1.changed() {
+                    changed = true;
+                    self.sync_tray_runtime_state();
+                }
                 let cb2 = ui.checkbox(
                     &mut self.settings.minimize_on_launch,
                     "Bir uygulama başlatıldığında Anvil Forge'u simge durumuna küçült",

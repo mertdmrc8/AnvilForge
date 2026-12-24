@@ -3,8 +3,10 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -60,23 +62,95 @@ pub(crate) fn write_file_atomic(target: &Path, content: &str) -> Result<(), Stri
             .map_err(|e| format!("Klasör oluşturulamadı ({}): {}", parent.display(), e))?;
     }
     let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = target.with_extension(format!("json.tmp.{}.{}", std::process::id(), seq));
-    fs::write(&tmp, content)
-        .map_err(|e| format!("Geçici dosya yazılamadı ({}): {}", tmp.display(), e))?;
-    if let Err(rename_err) = fs::rename(&tmp, target) {
-        // Windows üzerinde hedef mevcutsa önce kaldırıp tekrar dene
-        let _ = fs::remove_file(target);
-        if let Err(e2) = fs::rename(&tmp, target) {
+    let base_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("settings.json");
+    let tmp = target.with_file_name(format!("{}.tmp.{}.{}", base_name, std::process::id(), seq));
+
+    {
+        let mut f = fs::File::create(&tmp)
+            .map_err(|e| format!("Geçici dosya oluşturulamadı ({}): {}", tmp.display(), e))?;
+        if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+            drop(f);
             let _ = fs::remove_file(&tmp);
-            return Err(format!(
-                "Atomik kayıt başarısız ({}): {} / {}",
-                target.display(),
-                rename_err,
-                e2
-            ));
+            return Err(format!("Geçici dosya yazılamadı ({}): {}", tmp.display(), e));
         }
     }
-    Ok(())
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::time::Duration;
+
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        const ERROR_SHARING_VIOLATION: u32 = 32;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+            fn GetLastError() -> u32;
+        }
+
+        let src_w: Vec<u16> = tmp
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut last_err = 0u32;
+        for attempt in 0..4 {
+            let ok = unsafe {
+                MoveFileExW(
+                    src_w.as_ptr(),
+                    dst_w.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok != 0 {
+                return Ok(());
+            }
+            last_err = unsafe { GetLastError() };
+            if (last_err == ERROR_SHARING_VIOLATION || last_err == ERROR_ACCESS_DENIED)
+                && attempt < 3
+            {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            break;
+        }
+
+        let _ = fs::remove_file(&tmp);
+        Err(format!(
+            "Atomik kayıt başarısız ({}): Win32 hata kodu {}",
+            target.display(),
+            last_err
+        ))
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Err(rename_err) = fs::rename(&tmp, target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "Atomik kayıt başarısız ({}): {}",
+                target.display(),
+                rename_err
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl ForgeSettings {
@@ -85,10 +159,35 @@ impl ForgeSettings {
     }
 
     pub fn load() -> Self {
-        let path = Self::config_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
+        Self::load_from_path(&Self::config_path())
+    }
+
+    pub fn load_from_path(path: &Path) -> Self {
+        if let Ok(raw) = fs::read_to_string(path) {
             if let Ok(parsed) = serde_json::from_str::<Self>(&raw) {
                 return parsed;
+            }
+            if !raw.trim().is_empty() {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let base_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("settings.json");
+                let mut bak_path =
+                    path.with_file_name(format!("{}.corrupt.{}.bak", base_name, ts));
+                if bak_path.exists() {
+                    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+                    bak_path = path.with_file_name(format!(
+                        "{}.corrupt.{}.{}.bak",
+                        base_name, ts, seq
+                    ));
+                }
+                if fs::rename(path, &bak_path).is_err() {
+                    let _ = fs::copy(path, &bak_path);
+                }
             }
         }
         Self::default()
