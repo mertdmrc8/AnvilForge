@@ -17,14 +17,15 @@ use egui::{
 };
 
 use crate::catalog::{
-    detect_installed_app, fold_turkish_search, is_newer_version, launch_app,
-    launch_app_with_template, open_external_url, open_folder, reveal_in_explorer,
-    route_file_to_app, AppEntry, AppId, QuickTemplate,
+    detect_installed_app, fuzzy_match_score, is_newer_version, launch_app,
+    launch_app_with_template, normalize_path_key, open_external_url, open_folder,
+    reveal_in_explorer, route_file_to_app, AppEntry, AppId, QuickTemplate,
 };
 use crate::icons::{paint_icon, Icon};
 use crate::recent::{
-    collect_recent_files, filter_recent_entries, remove_recent_from_app_files, RecentFileEntry,
-    RecentFilter,
+    collect_recent_files, filter_recent_entries, filter_workspace_entries, folder_display_name,
+    remove_recent_from_app_files, scan_all_pinned_folders, scan_supported_files_in_folder,
+    RecentFileEntry, RecentFilter, WorkspaceFileEntry, MAX_PINNED_FOLDER_SCAN_FILES,
 };
 use crate::settings::{sync_theme_to_installed_apps, ForgeSettings};
 use crate::theme::{
@@ -32,7 +33,8 @@ use crate::theme::{
     regular_font, ForgePalette, ThemeMode,
 };
 use crate::updater::{
-    check_all_releases_async, cleanup_old_binary, download_and_install_async, uninstall_app_async,
+    check_all_releases_async, cleanup_old_binary, download_and_install_async,
+    start_batch_parallel_update, uninstall_app_async, BatchItemState, BatchUpdateState,
     ForgeBgEvent, RepoRelease, UpdateTarget, CURRENT_VERSION,
 };
 use crate::win_chrome;
@@ -73,6 +75,52 @@ impl NavTab {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteCategory {
+    App,
+    Template,
+    RecentFile,
+    PinnedFolderFile,
+    PinnedFolder,
+    Action,
+    Nav,
+    Theme,
+}
+
+impl PaletteCategory {
+    pub fn badge_tr(self) -> &'static str {
+        match self {
+            Self::App => "Uygulama",
+            Self::Template => "Şablon",
+            Self::RecentFile => "Son Dosya",
+            Self::PinnedFolderFile | Self::PinnedFolder => "Klasör",
+            Self::Action => "Eylem",
+            Self::Nav => "Sekme",
+            Self::Theme => "Tema",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaletteAction {
+    Launch(AppId),
+    Template(QuickTemplate),
+    OpenFile(PathBuf),
+    OpenWorkspace(PathBuf),
+    Nav(NavTab),
+    Theme(ThemeMode),
+    CheckUpdates,
+    UpdateAll,
+}
+
+#[derive(Clone, Debug)]
+pub struct PaletteEntry {
+    pub title: String,
+    pub subtitle: String,
+    pub category: PaletteCategory,
+    pub action: PaletteAction,
+}
+
 pub struct AnvilForgeApp {
     pub settings: ForgeSettings,
     pub active_tab: NavTab,
@@ -81,12 +129,19 @@ pub struct AnvilForgeApp {
     pub recent_filter: RecentFilter,
     pub recent_search: String,
 
+    pub active_workspace_folder: Option<PathBuf>,
+    pub workspace_files: Vec<WorkspaceFileEntry>,
+    pub workspace_search: String,
+    pub workspace_app_filter: Option<AppId>,
+    pub pinned_folder_index: Vec<WorkspaceFileEntry>,
+
     pub forge_latest: Option<RepoRelease>,
     pub forge_busy: Option<String>,
     pub pending_release_checks: usize,
     pub check_generation: u64,
     pub check_had_error: bool,
     pub update_queue: VecDeque<UpdateTarget>,
+    pub batch_update: BatchUpdateState,
     pub status_banner: Option<(String, bool)>,
     pub confirm_uninstall: Option<AppId>,
 
@@ -123,7 +178,17 @@ pub struct AnvilForgeApp {
     #[allow(dead_code)]
     pub last_recent_row_rects: Vec<Rect>,
     #[allow(dead_code)]
+    pub last_workspace_row_rects: Vec<Rect>,
+    #[allow(dead_code)]
     pub last_banner_rect: Option<Rect>,
+    #[allow(dead_code)]
+    pub last_batch_strip_rect: Option<Rect>,
+    #[allow(dead_code)]
+    pub last_update_banner_rect: Option<Rect>,
+    #[allow(dead_code)]
+    pub last_palette_rect: Option<Rect>,
+    #[allow(dead_code)]
+    pub last_palette_item_count: usize,
     #[allow(dead_code)]
     pub last_scroll_rect: Option<Rect>,
 }
@@ -158,12 +223,18 @@ impl AnvilForgeApp {
             recent_files: Vec::new(),
             recent_filter: RecentFilter::All,
             recent_search: String::new(),
+            active_workspace_folder: None,
+            workspace_files: Vec::new(),
+            workspace_search: String::new(),
+            workspace_app_filter: None,
+            pinned_folder_index: Vec::new(),
             forge_latest: None,
             forge_busy: None,
             pending_release_checks: 0,
             check_generation: 0,
             check_had_error: false,
             update_queue: VecDeque::new(),
+            batch_update: BatchUpdateState::default(),
             status_banner: None,
             confirm_uninstall: None,
             command_palette_open: false,
@@ -188,7 +259,12 @@ impl AnvilForgeApp {
             last_sidebar_width: 200.0,
             last_card_rects: Vec::new(),
             last_recent_row_rects: Vec::new(),
+            last_workspace_row_rects: Vec::new(),
             last_banner_rect: None,
+            last_batch_strip_rect: None,
+            last_update_banner_rect: None,
+            last_palette_rect: None,
+            last_palette_item_count: 0,
             last_scroll_rect: None,
         };
         app.refresh_local_state();
@@ -279,7 +355,9 @@ impl AnvilForgeApp {
     }
 
     pub fn is_any_install_busy(&self) -> bool {
-        self.forge_busy.is_some() || self.apps.iter().any(|a| a.busy_status.is_some())
+        self.batch_update.is_running()
+            || self.forge_busy.is_some()
+            || self.apps.iter().any(|a| a.busy_status.is_some())
     }
 
     pub fn installed_app_ids(&self) -> Vec<AppId> {
@@ -290,11 +368,78 @@ impl AnvilForgeApp {
             .collect()
     }
 
+    pub fn refresh_pinned_folders_index(&mut self) {
+        self.pinned_folder_index =
+            scan_all_pinned_folders(&self.settings.pinned_folders, MAX_PINNED_FOLDER_SCAN_FILES);
+        if let Some(ref folder) = self.active_workspace_folder {
+            if self.settings.is_folder_pinned(folder) {
+                self.workspace_files =
+                    scan_supported_files_in_folder(folder, MAX_PINNED_FOLDER_SCAN_FILES);
+            } else {
+                self.active_workspace_folder = None;
+                self.workspace_files.clear();
+            }
+        }
+    }
+
+    pub fn pin_folder(&mut self, folder: PathBuf) -> bool {
+        if !self.settings.pin_folder(folder.clone()) {
+            return false;
+        }
+        self.refresh_pinned_folders_index();
+        self.status_banner = Some((
+            format!("'{}' klasörü sabitlendi.", folder_display_name(&folder)),
+            false,
+        ));
+        true
+    }
+
+    pub fn unpin_folder(&mut self, folder: &Path) -> bool {
+        let name = folder_display_name(folder);
+        if !self.settings.unpin_folder(folder) {
+            return false;
+        }
+        if self
+            .active_workspace_folder
+            .as_ref()
+            .map(|p| normalize_path_key(p) == normalize_path_key(folder))
+            .unwrap_or(false)
+        {
+            self.active_workspace_folder = None;
+            self.workspace_files.clear();
+        }
+        self.refresh_pinned_folders_index();
+        self.status_banner = Some((format!("'{}' klasör sabitlemesi kaldırıldı.", name), false));
+        true
+    }
+
+    pub fn open_workspace_folder(&mut self, folder: PathBuf) {
+        self.workspace_files =
+            scan_supported_files_in_folder(&folder, MAX_PINNED_FOLDER_SCAN_FILES);
+        self.workspace_search.clear();
+        self.workspace_app_filter = None;
+        self.active_workspace_folder = Some(folder);
+    }
+
+    pub fn pin_folder_dialog(&mut self) {
+        if let Some(folder) = rfd::FileDialog::new()
+            .set_title("Çalışma Klasörü Sabitle")
+            .pick_folder()
+        {
+            let added = self.pin_folder(folder.clone());
+            self.open_workspace_folder(folder);
+            if !added {
+                self.status_banner = Some(("Bu klasör zaten sabitlenmiş.".to_string(), false));
+            }
+        }
+    }
+
     pub fn refresh_local_state(&mut self) {
         for entry in &mut self.apps {
             entry.installed = detect_installed_app(entry.id, &self.settings.custom_app_paths);
         }
         self.recent_files = collect_recent_files(&self.settings);
+        self.refresh_pinned_folders_index();
     }
 
     pub fn trigger_update_check(&mut self, ctx: &egui::Context) {
@@ -350,6 +495,15 @@ impl AnvilForgeApp {
 
     pub fn pending_app_update_count(&self) -> usize {
         self.apps.iter().filter(|a| a.has_update()).count()
+    }
+
+    /// Kurulu olup yeni GitHub sürümü bulunan tüm uygulamaları döndürür.
+    pub fn outdated_apps(&self) -> Vec<AppId> {
+        self.apps
+            .iter()
+            .filter(|a| a.has_update())
+            .map(|a| a.id)
+            .collect()
     }
 
     pub fn total_update_count(&self) -> usize {
@@ -426,7 +580,7 @@ impl AnvilForgeApp {
                 .unwrap_or("dosya");
             self.status_banner = Some((
                 format!(
-                    "Desteklenmeyen dosya türü: {} (Desteklenenler: .xlsx, .csv, .ods, .docx, .rtf, .md, .txt, .awdoc, .pdf)",
+                    "Desteklenmeyen dosya türü: {} (Desteklenenler: .xlsx, .xls, .csv, .ods, .docx, .odt, .rtf, .md, .txt, .awdoc, .pdf)",
                     name
                 ),
                 true,
@@ -443,8 +597,8 @@ impl AnvilForgeApp {
             .add_filter(
                 "Desteklenen Belgeler, Tablolar ve PDF",
                 &[
-                    "xlsx", "xlsm", "xlsb", "xls", "csv", "tsv", "ods", "docx", "awdoc", "rtf",
-                    "md", "markdown", "txt", "pdf",
+                    "xlsx", "xlsm", "xlsb", "xls", "csv", "tsv", "ods", "docx", "odt", "awdoc",
+                    "rtf", "md", "markdown", "txt", "pdf",
                 ],
             )
             .add_filter("PDF Belgesi (*.pdf)", &["pdf"])
@@ -453,8 +607,8 @@ impl AnvilForgeApp {
                 &["xlsx", "xlsm", "xlsb", "xls", "csv", "tsv", "ods"],
             )
             .add_filter(
-                "Belge (*.docx, *.rtf, *.md, *.txt, *.awdoc)",
-                &["docx", "awdoc", "rtf", "md", "markdown", "txt"],
+                "Belge (*.docx, *.odt, *.rtf, *.md, *.txt, *.awdoc)",
+                &["docx", "odt", "awdoc", "rtf", "md", "markdown", "txt"],
             )
             .pick_file()
         {
@@ -547,19 +701,97 @@ impl AnvilForgeApp {
     }
 
     pub fn update_all_available(&mut self, ctx: &egui::Context) {
-        let mut targets: Vec<UpdateTarget> = self
-            .apps
-            .iter()
-            .filter(|a| a.has_update() && a.busy_status.is_none())
-            .map(|a| UpdateTarget::App(a.id))
+        if self.is_any_install_busy() {
+            self.status_banner = Some((
+                "Devam eden bir güncelleme veya kurulum işlemi var; bitmesini bekleyin.".to_string(),
+                true,
+            ));
+            return;
+        }
+
+        let mut all_targets: Vec<UpdateTarget> = self
+            .outdated_apps()
+            .into_iter()
+            .filter(|&id| {
+                self.app_entry(id)
+                    .map(|a| a.busy_status.is_none())
+                    .unwrap_or(false)
+            })
+            .map(UpdateTarget::App)
             .collect();
         // Anvil Forge kendini en sona koyar (çünkü kendi güncellemesi uygulamayı kapatır!)
         if self.forge_has_update() && self.forge_busy.is_none() {
-            targets.push(UpdateTarget::Forge);
+            all_targets.push(UpdateTarget::Forge);
         }
-        for t in targets {
-            self.start_install_or_update(ctx, t);
+        if all_targets.is_empty() {
+            self.status_banner = Some(("Güncellenecek uygulama bulunamadı.".to_string(), false));
+            return;
         }
+
+        self.batch_update.start(all_targets.iter().copied());
+        let mut download_jobs: Vec<(UpdateTarget, String)> = Vec::new();
+        for target in all_targets {
+            let dl_url = match target {
+                UpdateTarget::Forge => self
+                    .forge_latest
+                    .as_ref()
+                    .filter(|r| r.is_setup_installer)
+                    .and_then(|r| r.download_url.clone()),
+                UpdateTarget::App(id) => self
+                    .app_entry(id)
+                    .filter(|e| e.latest_is_setup)
+                    .and_then(|e| e.latest_download_url.clone()),
+            };
+            if let Some(url) = dl_url {
+                match target {
+                    UpdateTarget::Forge => {
+                        self.forge_busy = Some("İndiriliyor %0...".to_string());
+                    }
+                    UpdateTarget::App(id) => {
+                        if let Some(e) = self.app_entry_mut(id) {
+                            e.busy_status = Some("İndiriliyor %0...".to_string());
+                        }
+                    }
+                }
+                self.batch_update
+                    .set_state(target, BatchItemState::Downloading { pct: 0 });
+                download_jobs.push((target, url));
+            } else {
+                self.batch_update.set_state(
+                    target,
+                    BatchItemState::Error(
+                        "Otomatik kurulum paketi (Setup.exe) bu sürümde bulunamadı.".to_string(),
+                    ),
+                );
+            }
+        }
+
+        if download_jobs.is_empty() {
+            self.batch_update.active = false;
+            self.batch_update.finished = true;
+            self.status_banner = Some((
+                "Otomatik indirilebilir kurulum paketi bulunamadı.".to_string(),
+                true,
+            ));
+            return;
+        }
+
+        let job_count = download_jobs.len();
+        self.status_banner = Some((
+            format!(
+                "{} uygulama paralel olarak indiriliyor; indirme bitince kurulumlar sırayla başlatılacak.",
+                job_count
+            ),
+            false,
+        ));
+        if !cfg!(test) {
+            start_batch_parallel_update(download_jobs, self.bg_tx.clone(), ctx.clone());
+        }
+    }
+
+    #[cfg(test)]
+    pub fn send_test_bg_event(&self, ev: ForgeBgEvent) {
+        let _ = self.bg_tx.send(ev);
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
@@ -658,6 +890,53 @@ impl AnvilForgeApp {
                     self.status_banner =
                         Some((format!("{}: {}", target.display_name(), error), true));
                     launch_next_queued = true;
+                }
+                ForgeBgEvent::BatchItemUpdate { target, state } => {
+                    let busy_txt = if state.is_terminal() {
+                        None
+                    } else {
+                        Some(state.status_label_tr())
+                    };
+                    match target {
+                        UpdateTarget::Forge => self.forge_busy = busy_txt,
+                        UpdateTarget::App(id) => {
+                            if let Some(e) = self.app_entry_mut(id) {
+                                e.busy_status = busy_txt;
+                            }
+                        }
+                    }
+                    self.batch_update.set_state(target, state);
+                }
+                ForgeBgEvent::BatchFinished {
+                    updated_count,
+                    error_count,
+                    has_self_update,
+                } => {
+                    self.batch_update.active = false;
+                    self.batch_update.finished = true;
+                    self.forge_busy = None;
+                    for entry in &mut self.apps {
+                        entry.busy_status = None;
+                    }
+                    self.refresh_local_state();
+                    let msg = if error_count == 0 {
+                        format!(
+                            "Toplu güncelleme tamamlandı: {} uygulama başarıyla güncellendi.",
+                            updated_count
+                        )
+                    } else {
+                        format!(
+                            "Toplu güncelleme tamamlandı: {} güncellendi, {} hata oluştu.",
+                            updated_count, error_count
+                        )
+                    };
+                    self.status_banner = Some((msg, error_count > 0));
+                    if has_self_update {
+                        self.update_queue.clear();
+                        self.allow_quit_from_tray = true;
+                        self.hidden_in_tray = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                 }
             }
         }
@@ -791,8 +1070,12 @@ impl AnvilForgeApp {
             self.command_palette_open = !self.command_palette_open;
             self.command_query.clear();
             self.command_selected = 0;
+            if self.command_palette_open {
+                self.refresh_pinned_folders_index();
+            }
         }
         if ctrl && ctx.input(|i| i.key_pressed(Key::Comma)) {
+            self.active_workspace_folder = None;
             self.active_tab = NavTab::Settings;
         }
         if ctx.input(|i| i.key_pressed(Key::F5)) {
@@ -821,7 +1104,12 @@ impl AnvilForgeApp {
         self.handle_shortcuts(ctx);
         self.last_card_rects.clear();
         self.last_recent_row_rects.clear();
+        self.last_workspace_row_rects.clear();
         self.last_banner_rect = None;
+        self.last_batch_strip_rect = None;
+        self.last_update_banner_rect = None;
+        self.last_palette_rect = None;
+        self.last_palette_item_count = 0;
         self.last_scroll_rect = None;
 
         if self.last_ram_poll.elapsed().as_secs() >= 2 {
@@ -893,18 +1181,27 @@ impl AnvilForgeApp {
                     ui.add_space(10.0);
                 }
 
+                let scroll_id = if let Some(ref ws) = self.active_workspace_folder {
+                    ("anvilforge_ws_scroll", normalize_path_key(ws))
+                } else {
+                    ("anvilforge_tab_scroll", format!("{:?}", self.active_tab))
+                };
                 let scroll_out = egui::ScrollArea::vertical()
-                    .id_salt(("anvilforge_main_scroll", self.active_tab))
+                    .id_salt(scroll_id)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         // Kayan dikey kaydırma çubuğunun sağdaki butonları kapatmaması için 12px sağ boşluk
                         let safe_w = (ui.available_width() - 12.0).max(240.0);
                         ui.set_max_width(safe_w);
-                        match self.active_tab {
-                            NavTab::Home => self.draw_home_view(ui, ctx, &pal),
-                            NavTab::Apps => self.draw_apps_view(ui, ctx, &pal),
-                            NavTab::Recent => self.draw_recent_view(ui, ctx, &pal),
-                            NavTab::Settings => self.draw_settings_view(ui, ctx, &pal),
+                        if let Some(ws_folder) = self.active_workspace_folder.clone() {
+                            self.draw_workspace_view(ui, ctx, &pal, &ws_folder);
+                        } else {
+                            match self.active_tab {
+                                NavTab::Home => self.draw_home_view(ui, ctx, &pal),
+                                NavTab::Apps => self.draw_apps_view(ui, ctx, &pal),
+                                NavTab::Recent => self.draw_recent_view(ui, ctx, &pal),
+                                NavTab::Settings => self.draw_settings_view(ui, ctx, &pal),
+                            }
                         }
                     });
                 self.last_scroll_rect = Some(scroll_out.inner_rect);
@@ -1047,6 +1344,7 @@ impl AnvilForgeApp {
                             self.command_palette_open = true;
                             self.command_query.clear();
                             self.command_selected = 0;
+                            self.refresh_pinned_folders_index();
                         }
                     }
 
@@ -1118,6 +1416,7 @@ impl AnvilForgeApp {
                                 self.command_palette_open = true;
                                 self.command_query.clear();
                                 self.command_selected = 0;
+                                self.refresh_pinned_folders_index();
                             }
                         }
 
@@ -1147,6 +1446,7 @@ impl AnvilForgeApp {
                                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
                             if r.clicked() {
+                                self.active_workspace_folder = None;
                                 if self.pending_app_update_count() > 0 {
                                     self.active_tab = NavTab::Apps;
                                 } else {
@@ -1192,6 +1492,10 @@ impl AnvilForgeApp {
         icon_rail: bool,
     ) {
         let pad_x = if icon_rail { 6 } else { 10 };
+        let mut pin_dialog_requested = false;
+        let mut open_ws_target: Option<PathBuf> = None;
+        let mut unpin_ws_target: Option<PathBuf> = None;
+
         egui::SidePanel::left("anvilforge_sidebar")
             .exact_width(width)
             .resizable(false)
@@ -1202,13 +1506,17 @@ impl AnvilForgeApp {
                     .inner_margin(Margin::symmetric(pad_x, 12)),
             )
             .show(ctx, |ui| {
+                let panel_bottom_y = ui.max_rect().max.y;
+                let footer_reserve = if icon_rail { 38.0 } else { 62.0 };
+
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     let upd_cnt = self.pending_app_update_count();
                     let recent_cnt = self.recent_files.len();
 
                     for &tab in NavTab::ALL {
-                        let selected = self.active_tab == tab;
+                        let selected =
+                            self.active_workspace_folder.is_none() && self.active_tab == tab;
                         let badge = match tab {
                             NavTab::Apps if upd_cnt > 0 => {
                                 Some((upd_cnt.to_string(), pal.accent, Color32::WHITE))
@@ -1230,7 +1538,312 @@ impl AnvilForgeApp {
                         )
                         .clicked()
                         {
+                            self.active_workspace_folder = None;
                             self.active_tab = tab;
+                        }
+                    }
+
+                    // Sabitlenen Klasörler (Çalışma Alanları) bölümü
+                    ui.add_space(6.0);
+                    let div_y = ui.cursor().min.y;
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(ui.cursor().min.x + 2.0, div_y),
+                            Pos2::new(ui.cursor().min.x + ui.available_width() - 2.0, div_y),
+                        ],
+                        Stroke::new(1.0_f32, pal.divider),
+                    );
+                    ui.add_space(8.0);
+
+                    let active_ws_key = self
+                        .active_workspace_folder
+                        .as_deref()
+                        .map(normalize_path_key);
+                    let folders_snapshot: Vec<PathBuf> = self.settings.pinned_folders.clone();
+
+                    if icon_rail {
+                        let (add_r, add_resp) =
+                            ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+                        if add_resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter()
+                                .rect_filled(add_r, CornerRadius::same(6), pal.btn_hover_bg);
+                        }
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(add_r.center(), Vec2::splat(14.0)),
+                            Icon::Plus,
+                            pal.icon_stroke,
+                        );
+                        if add_resp.on_hover_text("Klasör Sabitle...").clicked() {
+                            pin_dialog_requested = true;
+                        }
+
+                        let avail_list_h = (panel_bottom_y - ui.cursor().min.y - footer_reserve).max(0.0);
+                        if avail_list_h >= 30.0 && !folders_snapshot.is_empty() {
+                            egui::ScrollArea::vertical()
+                                .id_salt("sidebar_pinned_rail")
+                                .max_height(avail_list_h)
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    for folder in &folders_snapshot {
+                                        let is_sel = active_ws_key
+                                            .as_deref()
+                                            .map(|k| k == normalize_path_key(folder))
+                                            .unwrap_or(false);
+                                        let (r, resp) = ui.allocate_exact_size(
+                                            Vec2::new(ui.available_width(), 30.0),
+                                            Sense::click(),
+                                        );
+                                        if resp.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if is_sel {
+                                            ui.painter().rect_filled(
+                                                r,
+                                                CornerRadius::same(6),
+                                                pal.btn_active_bg,
+                                            );
+                                            let pill = Rect::from_min_size(
+                                                Pos2::new(r.min.x + 2.0, r.center().y - 7.0),
+                                                Vec2::new(3.0, 14.0),
+                                            );
+                                            ui.painter().rect_filled(
+                                                pill,
+                                                CornerRadius::same(2),
+                                                pal.accent_bright,
+                                            );
+                                        } else if resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                r,
+                                                CornerRadius::same(6),
+                                                pal.btn_hover_bg,
+                                            );
+                                        }
+                                        paint_icon(
+                                            ui.painter(),
+                                            Rect::from_center_size(r.center(), Vec2::splat(16.0)),
+                                            Icon::Folder,
+                                            if is_sel {
+                                                pal.accent_bright
+                                            } else {
+                                                pal.icon_stroke
+                                            },
+                                        );
+                                        if resp
+                                            .on_hover_text(format!(
+                                                "{}\n{}",
+                                                folder_display_name(folder),
+                                                folder.display()
+                                            ))
+                                            .clicked()
+                                        {
+                                            open_ws_target = Some(folder.clone());
+                                        }
+                                    }
+                                });
+                        }
+                    } else {
+                        let header_w = ui.available_width();
+                        let (hdr_r, _) =
+                            ui.allocate_exact_size(Vec2::new(header_w, 22.0), Sense::hover());
+                        let add_btn_r = Rect::from_center_size(
+                            Pos2::new(hdr_r.max.x - 11.0, hdr_r.center().y),
+                            Vec2::splat(20.0),
+                        );
+                        let hdr_clip = ui.painter().with_clip_rect(Rect::from_min_max(
+                            hdr_r.min,
+                            Pos2::new(add_btn_r.min.x - 4.0, hdr_r.max.y),
+                        ));
+                        hdr_clip.text(
+                            Pos2::new(hdr_r.min.x + 4.0, hdr_r.center().y),
+                            Align2::LEFT_CENTER,
+                            "Sabitlenen Klasörler",
+                            bold_font(10.5),
+                            pal.text_muted,
+                        );
+                        let add_resp = ui.interact(
+                            add_btn_r,
+                            Id::new("sidebar_pin_folder_plus"),
+                            Sense::click(),
+                        );
+                        if add_resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_filled(
+                                add_btn_r,
+                                CornerRadius::same(5),
+                                pal.btn_hover_bg,
+                            );
+                        }
+                        paint_icon(
+                            ui.painter(),
+                            add_btn_r.shrink(4.0),
+                            Icon::Plus,
+                            if add_resp.hovered() {
+                                pal.accent_bright
+                            } else {
+                                pal.icon_stroke
+                            },
+                        );
+                        if add_resp.on_hover_text("Çalışma klasörü sabitle").clicked() {
+                            pin_dialog_requested = true;
+                        }
+
+                        let avail_list_h = (panel_bottom_y - ui.cursor().min.y - footer_reserve).max(0.0);
+                        if avail_list_h >= 24.0 {
+                            if folders_snapshot.is_empty() {
+                                let (empty_r, empty_resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 26.0),
+                                    Sense::click(),
+                                );
+                                if empty_resp.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(
+                                        empty_r,
+                                        CornerRadius::same(6),
+                                        pal.btn_hover_bg,
+                                    );
+                                }
+                                ui.painter().text(
+                                    Pos2::new(empty_r.min.x + 6.0, empty_r.center().y),
+                                    Align2::LEFT_CENTER,
+                                    "+ Klasör ekle...",
+                                    regular_font(11.0),
+                                    pal.text_muted,
+                                );
+                                if empty_resp.clicked() {
+                                    pin_dialog_requested = true;
+                                }
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("sidebar_pinned_folders")
+                                    .max_height(avail_list_h)
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        for (idx, folder) in folders_snapshot.iter().enumerate() {
+                                            let is_sel = active_ws_key
+                                                .as_deref()
+                                                .map(|k| k == normalize_path_key(folder))
+                                                .unwrap_or(false);
+                                            let row_w = ui.available_width();
+                                            let (row_r, row_resp) = ui.allocate_exact_size(
+                                                Vec2::new(row_w, 30.0),
+                                                Sense::click(),
+                                            );
+                                            let unpin_r = Rect::from_center_size(
+                                                Pos2::new(row_r.max.x - 13.0, row_r.center().y),
+                                                Vec2::splat(20.0),
+                                            );
+                                            let unpin_resp = ui.interact(
+                                                unpin_r,
+                                                Id::new(("sidebar_unpin_folder", idx, folder)),
+                                                Sense::click(),
+                                            );
+                                            let hovered = row_resp.hovered() || unpin_resp.hovered();
+                                            if hovered {
+                                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                            }
+                                            if is_sel {
+                                                ui.painter().rect_filled(
+                                                    row_r,
+                                                    CornerRadius::same(6),
+                                                    pal.btn_active_bg,
+                                                );
+                                                let pill = Rect::from_min_size(
+                                                    Pos2::new(row_r.min.x + 2.0, row_r.center().y - 7.0),
+                                                    Vec2::new(3.0, 14.0),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    pill,
+                                                    CornerRadius::same(2),
+                                                    pal.accent_bright,
+                                                );
+                                            } else if hovered {
+                                                ui.painter().rect_filled(
+                                                    row_r,
+                                                    CornerRadius::same(6),
+                                                    pal.btn_hover_bg,
+                                                );
+                                            }
+                                            let icon_r = Rect::from_min_size(
+                                                Pos2::new(row_r.min.x + 10.0, row_r.center().y - 7.0),
+                                                Vec2::splat(14.0),
+                                            );
+                                            paint_icon(
+                                                ui.painter(),
+                                                icon_r,
+                                                Icon::Folder,
+                                                if is_sel {
+                                                    pal.accent_bright
+                                                } else {
+                                                    pal.icon_stroke
+                                                },
+                                            );
+                                            let text_right = if hovered {
+                                                unpin_r.min.x - 4.0
+                                            } else {
+                                                row_r.max.x - 6.0
+                                            };
+                                            let name = folder_display_name(folder);
+                                            let max_c =
+                                                ((text_right - (icon_r.max.x + 7.0)) / 6.6).max(6.0)
+                                                    as usize;
+                                            let disp = truncate_ellipsis(&name, max_c);
+                                            let clip = ui.painter().with_clip_rect(Rect::from_min_max(
+                                                Pos2::new(icon_r.max.x + 6.0, row_r.min.y),
+                                                Pos2::new(text_right, row_r.max.y),
+                                            ));
+                                            clip.text(
+                                                Pos2::new(icon_r.max.x + 7.0, row_r.center().y),
+                                                Align2::LEFT_CENTER,
+                                                disp,
+                                                if is_sel {
+                                                    bold_font(11.5)
+                                                } else {
+                                                    regular_font(11.5)
+                                                },
+                                                pal.text_primary,
+                                            );
+
+                                            if hovered {
+                                                if unpin_resp.hovered() {
+                                                    let red_bg = if pal.dark {
+                                                        Color32::from_rgba_unmultiplied(239, 68, 68, 42)
+                                                    } else {
+                                                        Color32::from_rgba_unmultiplied(220, 38, 38, 28)
+                                                    };
+                                                    ui.painter().rect_filled(
+                                                        unpin_r,
+                                                        CornerRadius::same(4),
+                                                        red_bg,
+                                                    );
+                                                }
+                                                paint_icon(
+                                                    ui.painter(),
+                                                    unpin_r.shrink(5.0),
+                                                    Icon::Close,
+                                                    if unpin_resp.hovered() {
+                                                        pal.danger_red
+                                                    } else {
+                                                        pal.text_muted
+                                                    },
+                                                );
+                                            }
+
+                                            let unpin_clicked = unpin_resp
+                                                .on_hover_text("Sabitlemeyi kaldır")
+                                                .clicked();
+                                            let row_clicked = row_resp
+                                                .on_hover_text(folder.display().to_string())
+                                                .clicked();
+                                            if unpin_clicked {
+                                                unpin_ws_target = Some(folder.clone());
+                                            } else if row_clicked {
+                                                open_ws_target = Some(folder.clone());
+                                            }
+                                        }
+                                    });
+                            }
                         }
                     }
                 });
@@ -1290,6 +1903,15 @@ impl AnvilForgeApp {
                     }
                 });
             });
+
+        if pin_dialog_requested {
+            self.pin_folder_dialog();
+        }
+        if let Some(f) = unpin_ws_target {
+            self.unpin_folder(&f);
+        } else if let Some(f) = open_ws_target {
+            self.open_workspace_folder(f);
+        }
     }
 
     fn draw_status_banner(&mut self, ui: &mut Ui, pal: &ForgePalette, msg: &str, is_err: bool) {
@@ -1445,23 +2067,19 @@ impl AnvilForgeApp {
                     if fluent_secondary_btn(ui, pal, "Dosya Aç...", 98.0).clicked() {
                         self.open_any_file_dialog(ctx);
                     }
-                    if upd_cnt > 0 {
-                        let busy = self.is_any_install_busy();
-                        ui.add_enabled_ui(!busy, |ui| {
-                            let lbl = if busy {
-                                "Güncelleniyor...".to_string()
-                            } else {
-                                format!("Tümünü Güncelle ({})", upd_cnt)
-                            };
-                            if fluent_primary_btn_colored(ui, pal.accent, &lbl, 142.0).clicked() {
-                                self.update_all_available(ctx);
-                            }
-                        });
-                    }
                 });
             });
 
-        ui.add_space(16.0);
+        // 1b. Toplu Güncelleme İlerleme Şeridi veya Yüksek Kontrastlı Güncelleme Bandı
+        if self.batch_update.active || !self.batch_update.items.is_empty() {
+            ui.add_space(10.0);
+            self.draw_batch_update_strip(ui, ctx, pal);
+        } else if upd_cnt > 0 {
+            ui.add_space(10.0);
+            self.draw_home_update_banner(ui, ctx, pal, upd_cnt);
+        }
+
+        ui.add_space(14.0);
 
         // 2. Duyarlı Uygulama Kartları (3 / 2 / 1 sütun, sıfır çakışma, eşit yükseklik)
         ui.label(
@@ -1905,6 +2523,10 @@ impl AnvilForgeApp {
             )
             .wrap(),
         );
+        if self.batch_update.active || !self.batch_update.items.is_empty() {
+            ui.add_space(10.0);
+            self.draw_batch_update_strip(ui, ctx, pal);
+        }
         ui.add_space(14.0);
 
         let snapshot: Vec<AppEntry> = self.apps.clone();
@@ -2903,85 +3525,746 @@ impl AnvilForgeApp {
             });
     }
 
-    fn draw_command_palette(&mut self, ctx: &egui::Context, pal: &ForgePalette) {
-        #[derive(Clone)]
-        enum CmdAction {
-            Launch(AppId),
-            Template(QuickTemplate),
-            OpenFile(PathBuf),
-            Nav(NavTab),
-            Theme(ThemeMode),
-            CheckUpdates,
-        }
-
-        let mut items: Vec<(String, String, CmdAction)> = vec![
-            (
-                "AnvilGrid — Yeni Tablo Başlat".to_string(),
-                "Uygulama".to_string(),
-                CmdAction::Launch(AppId::AnvilGrid),
-            ),
-            (
-                "AnvilWrite — Yeni Belge Başlat".to_string(),
-                "Uygulama".to_string(),
-                CmdAction::Launch(AppId::AnvilWrite),
-            ),
-            (
-                "AnvilPress — PDF Düzenleyici Başlat".to_string(),
-                "Uygulama".to_string(),
-                CmdAction::Launch(AppId::AnvilPress),
-            ),
-            (
-                "Güncellemeleri Denetle (Tümü)".to_string(),
-                "F5".to_string(),
-                CmdAction::CheckUpdates,
-            ),
-            (
-                "Uygulamalar ve Sürüm Yöneticisi".to_string(),
-                "Sekme".to_string(),
-                CmdAction::Nav(NavTab::Apps),
-            ),
-            (
-                "Son Dosyalar".to_string(),
-                "Sekme".to_string(),
-                CmdAction::Nav(NavTab::Recent),
-            ),
-            (
-                "Ayarlar ve Tema Eşitleme".to_string(),
-                "Ctrl+,".to_string(),
-                CmdAction::Nav(NavTab::Settings),
-            ),
-        ];
-        for &tpl in QuickTemplate::ALL {
-            items.push((
-                format!("Şablon: {}", tpl.label_tr()),
-                tpl.app().name().to_string(),
-                CmdAction::Template(tpl),
-            ));
-        }
-        for &m in ThemeMode::ALL {
-            items.push((
-                format!("Tema: {}", m.label_tr()),
-                "Tema".to_string(),
-                CmdAction::Theme(m),
-            ));
-        }
-        for r in self.recent_files.iter().filter(|f| f.exists).take(12) {
-            items.push((
-                r.file_name.clone(),
-                r.app.name().to_string(),
-                CmdAction::OpenFile(r.path.clone()),
-            ));
-        }
-
-        let q = fold_turkish_search(self.command_query.trim());
-        let filtered: Vec<(String, String, CmdAction)> = items
-            .into_iter()
-            .filter(|(t, c, _)| {
-                q.is_empty()
-                    || fold_turkish_search(t).contains(&q)
-                    || fold_turkish_search(c).contains(&q)
+    fn draw_home_update_banner(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        pal: &ForgePalette,
+        upd_cnt: usize,
+    ) {
+        let avail_w = ui.available_width().max(240.0);
+        let (bg, border) = if pal.dark {
+            (Color32::from_rgb(48, 28, 16), pal.accent_bright)
+        } else {
+            (Color32::from_rgb(255, 244, 236), pal.accent)
+        };
+        let mut names: Vec<String> = self
+            .apps
+            .iter()
+            .filter(|a| a.has_update())
+            .map(|a| {
+                format!(
+                    "{} v{}",
+                    a.id.name(),
+                    a.latest_version.as_deref().unwrap_or("yeni")
+                )
             })
             .collect();
+        if self.forge_has_update() {
+            let v = self
+                .forge_latest
+                .as_ref()
+                .map(|r| r.version.as_str())
+                .unwrap_or("yeni");
+            names.push(format!("Anvil Forge v{}", v));
+        }
+        let summary = if names.is_empty() {
+            format!("{} yeni güncelleme indirmeye hazır.", upd_cnt)
+        } else {
+            format!("Güncelleme hazır: {}", names.join(" · "))
+        };
+        let busy = self.is_any_install_busy();
+        let mut trigger_update_all = false;
+
+        let resp = Frame::new()
+            .fill(bg)
+            .stroke(Stroke::new(1.2_f32, border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width((avail_w - 30.0).max(200.0));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
+                    let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                    ui.painter().circle_filled(ic_r.center(), 13.0, pal.accent);
+                    paint_icon(
+                        ui.painter(),
+                        Rect::from_center_size(ic_r.center(), Vec2::splat(13.0)),
+                        Icon::Download,
+                        Color32::WHITE,
+                    );
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(
+                            egui::RichText::new(format!("{} Uygulama Güncellemesi Hazır", upd_cnt))
+                                .font(bold_font(12.5))
+                                .color(pal.text_primary),
+                        );
+                        ui.label(
+                            egui::RichText::new(summary)
+                                .font(regular_font(10.8))
+                                .color(pal.text_muted),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            let lbl = if busy {
+                                "Güncelleniyor...".to_string()
+                            } else {
+                                format!("Tümünü Güncelle ({})", upd_cnt)
+                            };
+                            if fluent_primary_btn_colored(ui, pal.accent, &lbl, 152.0).clicked() {
+                                trigger_update_all = true;
+                            }
+                        });
+                    });
+                });
+            });
+        self.last_update_banner_rect = Some(resp.response.rect);
+        if trigger_update_all {
+            self.update_all_available(ctx);
+        }
+    }
+
+    fn draw_batch_update_strip(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        pal: &ForgePalette,
+    ) {
+        let avail_w = ui.available_width().max(240.0);
+        let pct = self.batch_update.overall_progress();
+        let pct_i = (pct * 100.0).round() as u32;
+        let done_cnt = self.batch_update.completed_count();
+        let total_cnt = self.batch_update.items.len();
+        let finished = self.batch_update.finished;
+        let items_snapshot = self.batch_update.items.clone();
+        let mut dismiss_clicked = false;
+
+        let frame_resp = Frame::new()
+            .fill(pal.card_bg)
+            .stroke(Stroke::new(
+                1.2_f32,
+                if finished {
+                    pal.grid_green_bright
+                } else {
+                    pal.accent_bright
+                },
+            ))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                let inner_w = (avail_w - 30.0).max(200.0);
+                ui.set_width(inner_w);
+
+                ui.horizontal(|ui| {
+                    let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                    paint_icon(
+                        ui.painter(),
+                        ic_r.shrink(2.0),
+                        if finished { Icon::Check } else { Icon::Download },
+                        if finished {
+                            pal.grid_green_bright
+                        } else {
+                            pal.accent_bright
+                        },
+                    );
+                    let title = if finished {
+                        format!("Toplu Güncelleme Tamamlandı ({}/{})", done_cnt, total_cnt)
+                    } else {
+                        format!(
+                            "Toplu Güncelleme Sürüyor — {}/{} (%{} tamamlandı)",
+                            done_cnt, total_cnt, pct_i
+                        )
+                    };
+                    ui.label(
+                        egui::RichText::new(title)
+                            .font(bold_font(12.2))
+                            .color(pal.text_primary),
+                    );
+                    if finished {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (cr, cresp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                            if cresp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                ui.painter()
+                                    .rect_filled(cr, CornerRadius::same(5), pal.btn_hover_bg);
+                            }
+                            paint_icon(ui.painter(), cr.shrink(5.0), Icon::Close, pal.text_muted);
+                            if cresp.on_hover_text("Özet şeridini kapat").clicked() {
+                                dismiss_clicked = true;
+                            }
+                        });
+                    }
+                });
+
+                ui.add_space(6.0);
+                let (bar_r, _) = ui.allocate_exact_size(Vec2::new(inner_w, 6.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(bar_r, CornerRadius::same(3), pal.divider);
+                let fill_w = (bar_r.width() * pct).clamp(0.0, bar_r.width());
+                if fill_w > 0.5 {
+                    let fill_r = Rect::from_min_size(bar_r.min, Vec2::new(fill_w, bar_r.height()));
+                    ui.painter().rect_filled(
+                        fill_r,
+                        CornerRadius::same(3),
+                        if finished {
+                            pal.grid_green_bright
+                        } else {
+                            pal.accent
+                        },
+                    );
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                    for item in &items_snapshot {
+                        let (pill_bg, pill_fg, tooltip) = match &item.state {
+                            BatchItemState::Queued | BatchItemState::ReadyToInstall => {
+                                (pal.sidebar_bg, pal.text_muted, None)
+                            }
+                            BatchItemState::Downloading { .. } => (
+                                if pal.dark {
+                                    Color32::from_rgb(28, 44, 72)
+                                } else {
+                                    Color32::from_rgb(219, 234, 254)
+                                },
+                                if pal.dark {
+                                    pal.write_blue_bright
+                                } else {
+                                    pal.write_blue
+                                },
+                                None,
+                            ),
+                            BatchItemState::Installing => (pal.accent, Color32::WHITE, None),
+                            BatchItemState::Updated => (
+                                if pal.dark {
+                                    Color32::from_rgb(22, 54, 38)
+                                } else {
+                                    Color32::from_rgb(220, 252, 231)
+                                },
+                                if pal.dark {
+                                    pal.grid_green_bright
+                                } else {
+                                    pal.grid_green
+                                },
+                                None,
+                            ),
+                            BatchItemState::Error(err) => (
+                                if pal.dark {
+                                    Color32::from_rgb(72, 24, 28)
+                                } else {
+                                    Color32::from_rgb(254, 226, 226)
+                                },
+                                if pal.dark {
+                                    Color32::from_rgb(254, 202, 202)
+                                } else {
+                                    pal.danger_red
+                                },
+                                Some(err.as_str()),
+                            ),
+                        };
+                        let label = format!(
+                            "{} · {}",
+                            item.target.display_name(),
+                            item.state.status_label_tr()
+                        );
+                        let pr = paint_badge(ui, &label, pill_bg, pill_fg);
+                        if let Some(err_txt) = tooltip {
+                            ui.interact(
+                                pr,
+                                Id::new(("batch_pill_err", item.target.display_name())),
+                                Sense::hover(),
+                            )
+                            .on_hover_text(err_txt);
+                        }
+                    }
+                });
+            });
+        self.last_batch_strip_rect = Some(frame_resp.response.rect);
+        if dismiss_clicked {
+            self.batch_update.clear();
+        }
+    }
+
+    fn draw_workspace_view(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        pal: &ForgePalette,
+        folder: &Path,
+    ) {
+        let avail_w = ui.available_width().max(240.0);
+        let folder_name = folder_display_name(folder);
+        let folder_exists = folder.is_dir();
+        let mut do_unpin = false;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+            paint_icon(ui.painter(), ic_r.shrink(2.0), Icon::Folder, pal.accent_bright);
+            ui.label(
+                egui::RichText::new(&folder_name)
+                    .font(bold_font(18.0))
+                    .color(pal.text_primary),
+            );
+            paint_badge(
+                ui,
+                &format!("{} Dosya", self.workspace_files.len()),
+                pal.sidebar_bg,
+                pal.text_primary,
+            );
+            if fluent_secondary_btn(ui, pal, "Yenile", 74.0).clicked() {
+                self.workspace_files =
+                    scan_supported_files_in_folder(folder, MAX_PINNED_FOLDER_SCAN_FILES);
+                self.refresh_pinned_folders_index();
+            }
+            if folder_exists && fluent_secondary_btn(ui, pal, "Gezginde Aç", 104.0).clicked() {
+                if let Err(e) = open_folder(folder) {
+                    self.status_banner = Some((e, true));
+                }
+            }
+            if fluent_secondary_btn(ui, pal, "Sabitlemeyi Kaldır", 128.0).clicked() {
+                do_unpin = true;
+            }
+        });
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(folder.display().to_string())
+                    .font(regular_font(11.0))
+                    .color(pal.text_muted),
+            )
+            .truncate(),
+        );
+        ui.add_space(10.0);
+
+        if do_unpin {
+            self.unpin_folder(folder);
+            return;
+        }
+
+        if !folder_exists {
+            Frame::new()
+                .fill(pal.card_bg)
+                .stroke(Stroke::new(1.0_f32, pal.danger_red))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.set_width((avail_w - 36.0).max(200.0));
+                    ui.label(
+                        egui::RichText::new("Bu klasör diskte bulunamadı.")
+                            .font(bold_font(13.0))
+                            .color(pal.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Klasör taşınmış veya silinmiş olabilir. Yukarıdaki düğmeyle sabitlemeyi kaldırabilirsiniz.",
+                        )
+                        .font(regular_font(11.2))
+                        .color(pal.text_muted),
+                    );
+                });
+            return;
+        }
+
+        let search_w = (avail_w - 20.0).clamp(160.0, 260.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.workspace_search)
+                    .desired_width(search_w)
+                    .hint_text("Klasör içinde dosya ara..."),
+            );
+            let filters: &[(Option<AppId>, &str)] = &[
+                (None, "Tümü"),
+                (Some(AppId::AnvilGrid), "AnvilGrid"),
+                (Some(AppId::AnvilWrite), "AnvilWrite"),
+                (Some(AppId::AnvilPress), "AnvilPress"),
+            ];
+            for &(flt, lbl) in filters {
+                let active = self.workspace_app_filter == flt;
+                let btn = egui::Button::new(
+                    egui::RichText::new(lbl)
+                        .font(if active {
+                            bold_font(11.5)
+                        } else {
+                            regular_font(11.5)
+                        })
+                        .color(if active {
+                            Color32::WHITE
+                        } else {
+                            pal.text_primary
+                        }),
+                )
+                .fill(if active { pal.accent } else { pal.card_bg })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if active { pal.accent } else { pal.border },
+                ))
+                .corner_radius(CornerRadius::same(14));
+                let r = ui.add(btn);
+                if r.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if r.clicked() {
+                    self.workspace_app_filter = flt;
+                }
+            }
+        });
+        ui.add_space(10.0);
+
+        let filtered: Vec<WorkspaceFileEntry> = filter_workspace_entries(
+            &self.workspace_files,
+            self.workspace_app_filter,
+            &self.workspace_search,
+        )
+        .into_iter()
+        .cloned()
+        .collect();
+
+        if filtered.is_empty() {
+            Frame::new()
+                .fill(pal.card_bg)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.set_width((avail_w - 36.0).max(200.0));
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new("Bu klasörde desteklenen belge bulunamadı.")
+                                .font(bold_font(13.0))
+                                .color(pal.text_primary),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Desteklenen türler: .xlsx, .xls, .csv, .ods, .docx, .odt, .rtf, .md, .txt, .awdoc, .pdf",
+                            )
+                            .font(regular_font(11.0))
+                            .color(pal.text_muted),
+                        );
+                    });
+                });
+            return;
+        }
+
+        let mut open_target: Option<PathBuf> = None;
+        let mut pin_target: Option<PathBuf> = None;
+        let mut reveal_target: Option<PathBuf> = None;
+
+        Frame::new()
+            .fill(pal.card_bg)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(6, 6))
+            .show(ui, |ui| {
+                let row_w = (avail_w - 14.0).max(220.0);
+                ui.set_width(row_w);
+                ui.spacing_mut().item_spacing.y = 2.0;
+
+                for (idx, item) in filtered.iter().enumerate() {
+                    if idx > 0 {
+                        let y = ui.cursor().min.y;
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(ui.cursor().min.x + 8.0, y),
+                                Pos2::new(ui.cursor().min.x + row_w - 8.0, y),
+                            ],
+                            Stroke::new(1.0_f32, pal.divider),
+                        );
+                    }
+
+                    let row_h = 46.0_f32;
+                    let (row_rect, row_resp) =
+                        ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+                    self.last_workspace_row_rects.push(row_rect);
+
+                    let btn_sz = 26.0_f32;
+                    let btn_gap = 4.0_f32;
+                    let r_folder = Rect::from_center_size(
+                        Pos2::new(row_rect.max.x - 18.0, row_rect.center().y),
+                        Vec2::splat(btn_sz),
+                    );
+                    let r_pin = Rect::from_center_size(
+                        Pos2::new(r_folder.min.x - btn_gap - btn_sz * 0.5, row_rect.center().y),
+                        Vec2::splat(btn_sz),
+                    );
+                    let show_size = row_w >= 490.0;
+                    let controls_left = if show_size {
+                        r_pin.min.x - 62.0
+                    } else {
+                        r_pin.min.x - 8.0
+                    };
+
+                    let folder_resp = ui.interact(
+                        r_folder,
+                        Id::new(("ws_folder", idx, &item.file_name)),
+                        Sense::click(),
+                    );
+                    let pin_resp = ui.interact(
+                        r_pin,
+                        Id::new(("ws_pin", idx, &item.file_name)),
+                        Sense::click(),
+                    );
+                    let is_pinned_file = self.settings.is_pinned(&item.path);
+
+                    let row_hovered =
+                        row_resp.hovered() || folder_resp.hovered() || pin_resp.hovered();
+                    if row_hovered {
+                        ui.painter()
+                            .rect_filled(row_rect, CornerRadius::same(6), pal.btn_hover_bg);
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+
+                    let badge_col = match item.app {
+                        AppId::AnvilGrid => pal.grid_green,
+                        AppId::AnvilWrite => pal.write_blue,
+                        AppId::AnvilPress => pal.press_violet,
+                    };
+                    let badge_r = Rect::from_center_size(
+                        Pos2::new(row_rect.min.x + 31.0, row_rect.center().y),
+                        Vec2::new(46.0, 21.0),
+                    );
+                    ui.painter()
+                        .rect_filled(badge_r, CornerRadius::same(10), badge_col);
+                    ui.painter().text(
+                        badge_r.center(),
+                        Align2::CENTER_CENTER,
+                        item.app.short_badge(),
+                        bold_font(10.2),
+                        Color32::WHITE,
+                    );
+
+                    let text_left = badge_r.max.x + 10.0;
+                    let text_right = controls_left.max(text_left + 40.0);
+                    let text_clip = ui.painter().with_clip_rect(Rect::from_min_max(
+                        Pos2::new(text_left, row_rect.min.y),
+                        Pos2::new(text_right, row_rect.max.y),
+                    ));
+                    let max_name_chars = ((text_right - text_left) / 7.2).max(10.0) as usize;
+                    let disp_name = truncate_ellipsis(&item.file_name, max_name_chars);
+                    text_clip.text(
+                        Pos2::new(text_left, row_rect.min.y + 15.0),
+                        Align2::LEFT_CENTER,
+                        disp_name,
+                        bold_font(12.2),
+                        pal.text_primary,
+                    );
+                    let sub_raw = if item.relative_dir.is_empty() {
+                        format!("{} ile açılır", item.app.name())
+                    } else {
+                        format!("{} · {}", item.relative_dir, item.app.name())
+                    };
+                    let max_sub_chars = ((text_right - text_left) / 6.0).max(12.0) as usize;
+                    let disp_sub = truncate_ellipsis(&sub_raw, max_sub_chars);
+                    text_clip.text(
+                        Pos2::new(text_left, row_rect.min.y + 32.0),
+                        Align2::LEFT_CENTER,
+                        disp_sub,
+                        regular_font(10.3),
+                        pal.text_muted,
+                    );
+
+                    if show_size {
+                        ui.painter().text(
+                            Pos2::new(r_pin.min.x - 10.0, row_rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            item.size_display(),
+                            regular_font(10.5),
+                            pal.text_muted,
+                        );
+                    }
+
+                    if pin_resp.hovered() {
+                        ui.painter()
+                            .rect_filled(r_pin, CornerRadius::same(5), pal.card_bg);
+                    }
+                    paint_icon(
+                        ui.painter(),
+                        r_pin.shrink(5.0),
+                        if is_pinned_file {
+                            Icon::PinFilled
+                        } else {
+                            Icon::Pin
+                        },
+                        if is_pinned_file {
+                            pal.accent_bright
+                        } else {
+                            pal.text_muted
+                        },
+                    );
+
+                    if folder_resp.hovered() {
+                        ui.painter()
+                            .rect_filled(r_folder, CornerRadius::same(5), pal.card_bg);
+                    }
+                    paint_icon(
+                        ui.painter(),
+                        r_folder.shrink(5.0),
+                        Icon::Folder,
+                        pal.icon_stroke,
+                    );
+
+                    let pin_clicked = pin_resp
+                        .on_hover_text(if is_pinned_file {
+                            "Son dosyalardan sabitlemeyi kaldır"
+                        } else {
+                            "Son dosyalara sabitle"
+                        })
+                        .clicked();
+                    let folder_clicked = folder_resp.on_hover_text("Klasörde Göster").clicked();
+                    let row_tip = format!(
+                        "{}\n{} ile açmak için tıklayın",
+                        item.path.display(),
+                        item.app.name()
+                    );
+                    if pin_clicked {
+                        pin_target = Some(item.path.clone());
+                    } else if folder_clicked {
+                        reveal_target = Some(item.path.clone());
+                    } else if row_resp.on_hover_text(row_tip).clicked() {
+                        open_target = Some(item.path.clone());
+                    }
+                }
+            });
+
+        if let Some(p) = open_target {
+            self.open_file_routed(ctx, &p);
+        }
+        if let Some(p) = pin_target {
+            self.settings.toggle_pin(&p);
+            self.refresh_local_state();
+        }
+        if let Some(p) = reveal_target {
+            if let Err(e) = reveal_in_explorer(&p) {
+                self.status_banner = Some((e, true));
+            }
+        }
+    }
+
+    /// Global `Ctrl+K` Komut Paleti sonuçlarını 4 ana kategoride (Uygulama, Şablon, Son Dosya, Klasör)
+    /// Türkçe duyarlı alt-dize ve bulanık (fuzzy) puanlama ile toplar.
+    pub fn collect_palette_entries(&self, query: &str) -> Vec<PaletteEntry> {
+        let mut all: Vec<PaletteEntry> = Vec::new();
+
+        // 1. Uygulamalar
+        for &id in AppId::ALL {
+            all.push(PaletteEntry {
+                title: format!("{} — {}", id.name(), id.tagline_tr()),
+                subtitle: "Uygulamayı başlat".to_string(),
+                category: PaletteCategory::App,
+                action: PaletteAction::Launch(id),
+            });
+        }
+
+        // Toplu güncelleme eylemi (yalnızca güncelleme varsa)
+        let upd_cnt = self.total_update_count();
+        if upd_cnt > 0 {
+            all.push(PaletteEntry {
+                title: format!("Tümünü Güncelle ({})", upd_cnt),
+                subtitle: "Paralel indir ve sırayla kur".to_string(),
+                category: PaletteCategory::Action,
+                action: PaletteAction::UpdateAll,
+            });
+        }
+
+        // 2. Hızlı Şablonlar
+        for &tpl in QuickTemplate::ALL {
+            all.push(PaletteEntry {
+                title: tpl.label_tr().to_string(),
+                subtitle: format!("{} şablonu", tpl.app().name()),
+                category: PaletteCategory::Template,
+                action: PaletteAction::Template(tpl),
+            });
+        }
+
+        // 3. Son Belgeler
+        let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for r in self.recent_files.iter().filter(|f| f.exists).take(30) {
+            seen_paths.insert(normalize_path_key(&r.path));
+            all.push(PaletteEntry {
+                title: r.file_name.clone(),
+                subtitle: format!("{} · {}", r.app.name(), r.folder_display),
+                category: PaletteCategory::RecentFile,
+                action: PaletteAction::OpenFile(r.path.clone()),
+            });
+        }
+
+        // 4. Sabitlenen Klasörler ve Sabitlenen Klasör Dosyaları (<= 200 dosya sınırı)
+        for folder in &self.settings.pinned_folders {
+            all.push(PaletteEntry {
+                title: folder_display_name(folder),
+                subtitle: format!("Çalışma klasörünü aç · {}", folder.display()),
+                category: PaletteCategory::PinnedFolder,
+                action: PaletteAction::OpenWorkspace(folder.clone()),
+            });
+        }
+        for wf in self
+            .pinned_folder_index
+            .iter()
+            .take(MAX_PINNED_FOLDER_SCAN_FILES)
+        {
+            let key = normalize_path_key(&wf.path);
+            if seen_paths.contains(&key) {
+                continue;
+            }
+            let sub = if wf.relative_dir.is_empty() {
+                format!("{} · {}", wf.folder_name, wf.app.name())
+            } else {
+                format!("{}\\{} · {}", wf.folder_name, wf.relative_dir, wf.app.name())
+            };
+            all.push(PaletteEntry {
+                title: wf.file_name.clone(),
+                subtitle: sub,
+                category: PaletteCategory::PinnedFolderFile,
+                action: PaletteAction::OpenFile(wf.path.clone()),
+            });
+        }
+
+        // 5. Hızlı Eylemler, Sekmeler ve Temalar
+        all.push(PaletteEntry {
+            title: "Güncellemeleri Denetle (Tümü)".to_string(),
+            subtitle: "Kısayol: F5".to_string(),
+            category: PaletteCategory::Action,
+            action: PaletteAction::CheckUpdates,
+        });
+        for &tab in NavTab::ALL {
+            all.push(PaletteEntry {
+                title: tab.label_tr().to_string(),
+                subtitle: "Sekmeye git".to_string(),
+                category: PaletteCategory::Nav,
+                action: PaletteAction::Nav(tab),
+            });
+        }
+        for &m in ThemeMode::ALL {
+            all.push(PaletteEntry {
+                title: format!("Tema: {}", m.label_tr()),
+                subtitle: m.desc_tr().to_string(),
+                category: PaletteCategory::Theme,
+                action: PaletteAction::Theme(m),
+            });
+        }
+
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return all.into_iter().take(48).collect();
+        }
+
+        let mut scored: Vec<(i32, usize, PaletteEntry)> = Vec::new();
+        for (idx, entry) in all.into_iter().enumerate() {
+            let best_score = [
+                fuzzy_match_score(&entry.title, trimmed).map(|s| s + 120),
+                fuzzy_match_score(&entry.subtitle, trimmed),
+                fuzzy_match_score(entry.category.badge_tr(), trimmed).map(|s| s - 80),
+            ]
+            .into_iter()
+            .flatten()
+            .max();
+            if let Some(sc) = best_score {
+                scored.push((sc, idx, entry));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().take(50).map(|(_, _, e)| e).collect()
+    }
+
+    fn draw_command_palette(&mut self, ctx: &egui::Context, pal: &ForgePalette) {
+        let filtered = self.collect_palette_entries(&self.command_query);
+        self.last_palette_item_count = filtered.len();
 
         let mut key_navigated = false;
         if !filtered.is_empty() {
@@ -3000,98 +4283,283 @@ impl AnvilForgeApp {
 
         let pointer_moved = ctx.input(|i| i.pointer.delta() != Vec2::ZERO);
 
-        let mut exec: Option<CmdAction> = None;
+        let mut exec: Option<PaletteAction> = None;
         if ctx.input(|i| i.key_pressed(Key::Enter)) {
-            if let Some((_, _, act)) = filtered.get(self.command_selected) {
-                exec = Some(act.clone());
+            if let Some(entry) = filtered.get(self.command_selected) {
+                exec = Some(entry.action.clone());
             }
         }
 
-        let modal_w = (ctx.screen_rect().width() - 48.0).clamp(320.0, 480.0);
-        let mut open = true;
-        egui::Window::new("Hızlı Başlatıcı (Ctrl+K)")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 62.0))
+        let screen = ctx.screen_rect();
+        // Yarı saydam arka plan perdesi (dışarı tıklanınca kapatır)
+        let mut close_backdrop = false;
+        egui::Area::new(Id::new("anvilforge_cmd_backdrop"))
+            .order(Order::Foreground)
+            .fixed_pos(screen.min)
             .show(ctx, |ui| {
-                ui.set_width(modal_w);
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.command_query)
-                        .desired_width(modal_w)
-                        .hint_text("Uygulama, tema veya son dosya yazın... (↑/↓, Enter, Esc)"),
+                let (bg_r, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    bg_r,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(10, 14, 22, if pal.dark { 150 } else { 95 }),
                 );
-                resp.request_focus();
-                ui.add_space(6.0);
+                if bg_resp.clicked() {
+                    close_backdrop = true;
+                }
+            });
 
-                egui::ScrollArea::vertical()
-                    .max_height((ctx.screen_rect().height() - 180.0).clamp(160.0, 300.0))
+        let modal_w = (screen.width() - 40.0).clamp(320.0, 560.0);
+        let list_max_h = (screen.height() - 190.0).clamp(150.0, 340.0);
+        let modal_pos = Pos2::new((screen.center().x - modal_w * 0.5).max(16.0), 54.0);
+
+        let area_resp = egui::Area::new(Id::new("anvilforge_cmd_modal"))
+            .order(Order::Foreground)
+            .fixed_pos(modal_pos)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.2_f32, pal.accent_bright))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
-                        for (idx, (title, cat, act)) in filtered.iter().enumerate() {
-                            let sel = idx == self.command_selected;
-                            let (r, bresp) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 30.0),
-                                Sense::click(),
+                        let inner_w = (modal_w - 24.0).max(260.0);
+                        ui.set_width(inner_w);
+
+                        // Üst arama satırı
+                        ui.horizontal(|ui| {
+                            let (ic_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                            paint_icon(
+                                ui.painter(),
+                                ic_r.shrink(2.0),
+                                Icon::Search,
+                                pal.accent_bright,
                             );
-                            if bresp.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                if pointer_moved {
-                                    self.command_selected = idx;
+                            let input_w = (inner_w - 68.0).max(160.0);
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.command_query)
+                                    .desired_width(input_w)
+                                    .hint_text(
+                                        "Uygulama, şablon, son dosya veya klasör dosyası ara...",
+                                    ),
+                            );
+                            resp.request_focus();
+                            paint_badge(ui, "ESC", pal.sidebar_bg, pal.text_muted);
+                        });
+
+                        ui.add_space(8.0);
+                        let div_y = ui.cursor().min.y;
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(ui.cursor().min.x, div_y),
+                                Pos2::new(ui.cursor().min.x + inner_w, div_y),
+                            ],
+                            Stroke::new(1.0_f32, pal.divider),
+                        );
+                        ui.add_space(6.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("anvilforge_cmd_results")
+                            .max_height(list_max_h)
+                            .show(ui, |ui| {
+                                ui.set_width(inner_w);
+                                ui.spacing_mut().item_spacing.y = 2.0;
+
+                                for (idx, entry) in filtered.iter().enumerate() {
+                                    let sel = idx == self.command_selected;
+                                    let row_w = (ui.available_width() - 4.0).max(220.0);
+                                    let (r, bresp) = ui.allocate_exact_size(
+                                        Vec2::new(row_w, 40.0),
+                                        Sense::click(),
+                                    );
+                                    if bresp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        if pointer_moved {
+                                            self.command_selected = idx;
+                                        }
+                                    }
+                                    if sel && key_navigated {
+                                        bresp.scroll_to_me(Some(egui::Align::Center));
+                                    }
+                                    if sel || bresp.hovered() {
+                                        ui.painter().rect_filled(
+                                            r,
+                                            CornerRadius::same(7),
+                                            if sel {
+                                                pal.btn_active_bg
+                                            } else {
+                                                pal.btn_hover_bg
+                                            },
+                                        );
+                                    }
+                                    if sel {
+                                        let pill = Rect::from_min_size(
+                                            Pos2::new(r.min.x + 2.0, r.center().y - 9.0),
+                                            Vec2::new(3.0, 18.0),
+                                        );
+                                        ui.painter().rect_filled(
+                                            pill,
+                                            CornerRadius::same(2),
+                                            pal.accent_bright,
+                                        );
+                                    }
+
+                                    // Sağda kategori rozeti hapı
+                                    let badge_txt = entry.category.badge_tr();
+                                    let (badge_bg, badge_fg) = match entry.category {
+                                        PaletteCategory::App => (pal.accent, Color32::WHITE),
+                                        PaletteCategory::Template => (
+                                            if pal.dark {
+                                                Color32::from_rgb(26, 48, 82)
+                                            } else {
+                                                Color32::from_rgb(219, 234, 254)
+                                            },
+                                            if pal.dark {
+                                                pal.write_blue_bright
+                                            } else {
+                                                pal.write_blue
+                                            },
+                                        ),
+                                        PaletteCategory::RecentFile => (
+                                            if pal.dark {
+                                                Color32::from_rgb(24, 52, 38)
+                                            } else {
+                                                Color32::from_rgb(220, 252, 231)
+                                            },
+                                            if pal.dark {
+                                                pal.grid_green_bright
+                                            } else {
+                                                pal.grid_green
+                                            },
+                                        ),
+                                        PaletteCategory::PinnedFolder
+                                        | PaletteCategory::PinnedFolderFile => (
+                                            if pal.dark {
+                                                Color32::from_rgb(56, 36, 18)
+                                            } else {
+                                                Color32::from_rgb(254, 243, 199)
+                                            },
+                                            if pal.dark {
+                                                pal.accent_bright
+                                            } else {
+                                                Color32::from_rgb(146, 64, 14)
+                                            },
+                                        ),
+                                        _ => (pal.sidebar_bg, pal.text_muted),
+                                    };
+                                    let bg_galley = ui.painter().layout_no_wrap(
+                                        badge_txt.to_string(),
+                                        bold_font(9.8),
+                                        badge_fg,
+                                    );
+                                    let bw = (bg_galley.size().x + 14.0).max(54.0);
+                                    let br = Rect::from_center_size(
+                                        Pos2::new(r.max.x - bw * 0.5 - 8.0, r.center().y),
+                                        Vec2::new(bw, 20.0),
+                                    );
+                                    ui.painter().rect_filled(br, CornerRadius::same(10), badge_bg);
+                                    ui.painter().text(
+                                        br.center(),
+                                        Align2::CENTER_CENTER,
+                                        badge_txt,
+                                        bold_font(9.8),
+                                        badge_fg,
+                                    );
+
+                                    let text_left = r.min.x + 12.0;
+                                    let text_right = (br.min.x - 10.0).max(text_left + 40.0);
+                                    let clip = ui.painter().with_clip_rect(Rect::from_min_max(
+                                        Pos2::new(text_left, r.min.y),
+                                        Pos2::new(text_right, r.max.y),
+                                    ));
+                                    let max_t = ((text_right - text_left) / 7.0).max(12.0) as usize;
+                                    let max_s = ((text_right - text_left) / 5.8).max(14.0) as usize;
+                                    clip.text(
+                                        Pos2::new(text_left, r.min.y + 13.5),
+                                        Align2::LEFT_CENTER,
+                                        truncate_ellipsis(&entry.title, max_t),
+                                        if sel {
+                                            bold_font(12.0)
+                                        } else {
+                                            regular_font(12.0)
+                                        },
+                                        pal.text_primary,
+                                    );
+                                    clip.text(
+                                        Pos2::new(text_left, r.min.y + 29.0),
+                                        Align2::LEFT_CENTER,
+                                        truncate_ellipsis(&entry.subtitle, max_s),
+                                        regular_font(10.0),
+                                        pal.text_muted,
+                                    );
+
+                                    if bresp.clicked() {
+                                        exec = Some(entry.action.clone());
+                                    }
                                 }
-                            }
-                            if sel && key_navigated {
-                                bresp.scroll_to_me(Some(egui::Align::Center));
-                            }
-                            if sel || bresp.hovered() {
-                                ui.painter().rect_filled(
-                                    r,
-                                    CornerRadius::same(6),
-                                    if sel { pal.btn_active_bg } else { pal.btn_hover_bg },
-                                );
-                            }
-                            let clip = ui.painter().with_clip_rect(Rect::from_min_max(
-                                Pos2::new(r.min.x + 8.0, r.min.y),
-                                Pos2::new(r.max.x - 80.0, r.max.y),
-                            ));
-                            clip.text(
-                                Pos2::new(r.min.x + 10.0, r.center().y),
-                                Align2::LEFT_CENTER,
-                                title,
-                                if sel { bold_font(12.0) } else { regular_font(12.0) },
-                                pal.text_primary,
-                            );
-                            ui.painter().text(
-                                Pos2::new(r.max.x - 10.0, r.center().y),
-                                Align2::RIGHT_CENTER,
-                                cat,
-                                regular_font(10.5),
-                                pal.text_muted,
-                            );
-                            if bresp.clicked() {
-                                exec = Some(act.clone());
-                            }
-                        }
-                        if filtered.is_empty() {
+
+                                if filtered.is_empty() {
+                                    ui.add_space(12.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("Eşleşen sonuç bulunamadı.")
+                                                .font(regular_font(11.8))
+                                                .color(pal.text_muted),
+                                        );
+                                    });
+                                    ui.add_space(12.0);
+                                }
+                            });
+
+                        ui.add_space(6.0);
+                        let foot_y = ui.cursor().min.y;
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(ui.cursor().min.x, foot_y),
+                                Pos2::new(ui.cursor().min.x + inner_w, foot_y),
+                            ],
+                            Stroke::new(1.0_f32, pal.divider),
+                        );
+                        ui.add_space(5.0);
+                        ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new("Eşleşen sonuç bulunamadı.")
+                                egui::RichText::new("↑↓ Gezin  ·  Enter Aç  ·  Esc Kapat")
+                                    .font(regular_font(10.2))
                                     .color(pal.text_muted),
                             );
-                        }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("{} sonuç", filtered.len()))
+                                            .font(regular_font(10.2))
+                                            .color(pal.text_muted),
+                                    );
+                                },
+                            );
+                        });
                     });
             });
 
-        if !open {
+        self.last_palette_rect = Some(area_resp.response.rect);
+
+        if close_backdrop {
             self.command_palette_open = false;
         }
         if let Some(act) = exec {
             self.command_palette_open = false;
             match act {
-                CmdAction::Launch(id) => self.launch_app_by_id(ctx, id, None),
-                CmdAction::Template(tpl) => self.launch_quick_template(ctx, tpl),
-                CmdAction::OpenFile(p) => self.open_file_routed(ctx, &p),
-                CmdAction::Nav(tab) => self.active_tab = tab,
-                CmdAction::Theme(m) => self.set_theme(ctx, m),
-                CmdAction::CheckUpdates => self.trigger_update_check(ctx),
+                PaletteAction::Launch(id) => self.launch_app_by_id(ctx, id, None),
+                PaletteAction::Template(tpl) => self.launch_quick_template(ctx, tpl),
+                PaletteAction::OpenFile(p) => self.open_file_routed(ctx, &p),
+                PaletteAction::OpenWorkspace(dir) => self.open_workspace_folder(dir),
+                PaletteAction::Nav(tab) => {
+                    self.active_workspace_folder = None;
+                    self.active_tab = tab;
+                }
+                PaletteAction::Theme(m) => self.set_theme(ctx, m),
+                PaletteAction::CheckUpdates => self.trigger_update_check(ctx),
+                PaletteAction::UpdateAll => self.update_all_available(ctx),
             }
         }
     }

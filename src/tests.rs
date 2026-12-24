@@ -3,17 +3,19 @@ use std::time::Instant;
 
 use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, Vec2};
 
-use crate::app::{truncate_ellipsis, AnvilForgeApp, NavTab};
+use crate::app::{truncate_ellipsis, AnvilForgeApp, NavTab, PaletteCategory};
 use crate::catalog::{
-    find_uninstaller_near, fold_turkish_search, is_newer_version, normalize_path_key,
-    route_file_to_app, validate_external_url, AppId, QuickTemplate,
+    find_uninstaller_near, fold_turkish_search, fuzzy_match_score, is_newer_version,
+    normalize_path_key, route_file_to_app, validate_external_url, AppId, InstalledInfo,
+    QuickTemplate,
 };
 use crate::recent::{
     collect_recent_files_from_sources, filter_recent_entries, remove_recent_from_sources,
-    RecentFileEntry, RecentFilter,
+    scan_supported_files_in_folder, RecentFileEntry, RecentFilter, MAX_PINNED_FOLDER_SCAN_FILES,
 };
 use crate::settings::{patch_theme_in_json_file, ForgeSettings};
 use crate::theme::{ForgePalette, ThemeMode};
+use crate::updater::{BatchItemState, ForgeBgEvent, UpdateTarget};
 
 fn run_frame(app: &mut AnvilForgeApp, ctx: &egui::Context, size: Vec2, events: Vec<Event>) {
     let input = RawInput {
@@ -67,6 +69,7 @@ fn test_themes_wcag_contrast_and_zero_forbidden_brand_strings() {
         "excel",
         "word",
         "ms office",
+        "tugbay",
     ];
 
     for &tm in ThemeMode::ALL {
@@ -122,6 +125,7 @@ fn test_file_extension_routing_version_and_url_security_allowlist() {
     assert_eq!(route_file_to_app(Path::new("RAPOR.CSV")), Some(AppId::AnvilGrid));
     assert_eq!(route_file_to_app(Path::new("veri.ods")), Some(AppId::AnvilGrid));
     assert_eq!(route_file_to_app(Path::new("makale.docx")), Some(AppId::AnvilWrite));
+    assert_eq!(route_file_to_app(Path::new("belge.odt")), Some(AppId::AnvilWrite));
     assert_eq!(route_file_to_app(Path::new("gizli.awdoc")), Some(AppId::AnvilWrite));
     assert_eq!(route_file_to_app(Path::new("notlar.md")), Some(AppId::AnvilWrite));
     assert_eq!(route_file_to_app(Path::new("belge.pdf")), Some(AppId::AnvilPress));
@@ -539,4 +543,289 @@ fn test_heavy_stress_500_recent_files_rapid_resize_sweep_and_low_ram() {
     );
     assert!(p95 < 120.0, "Stres altında p95 kare süresi çok yüksek: {:.2}ms", p95);
     assert!(rss_mb < 350.0, "Stres altında RAM tüketimi çok yüksek: {:.1}MB", rss_mb);
+}
+
+#[test]
+fn test_v150_batch_update_pinned_folders_and_ctrl_k_palette() {
+    let ctx = egui::Context::default();
+    let mut app = AnvilForgeApp::new(&ctx);
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Güncel olmayan uygulama tespiti + "Tümünü Güncelle" paralel toplu güncelleme durumu & arayüzü
+    let fake_grid = tmp.path().join("AnvilGrid.exe");
+    let fake_write = tmp.path().join("AnvilWrite.exe");
+    let fake_press = tmp.path().join("AnvilPress.exe");
+    std::fs::write(&fake_grid, b"grid").unwrap();
+    std::fs::write(&fake_write, b"write").unwrap();
+    std::fs::write(&fake_press, b"press").unwrap();
+
+    if let Some(e) = app.app_entry_mut(AppId::AnvilGrid) {
+        e.installed = Some(InstalledInfo {
+            exe_path: fake_grid,
+            version: Some("8.5.0".to_string()),
+            is_custom_path: false,
+            uninstaller_path: None,
+        });
+        e.latest_version = Some("8.6.0".to_string());
+        e.latest_download_url = Some("https://example.invalid/AnvilGrid-Setup-v8.6.0.exe".to_string());
+        e.latest_is_setup = true;
+    }
+    if let Some(e) = app.app_entry_mut(AppId::AnvilWrite) {
+        e.installed = Some(InstalledInfo {
+            exe_path: fake_write,
+            version: Some("3.3.0".to_string()),
+            is_custom_path: false,
+            uninstaller_path: None,
+        });
+        e.latest_version = Some("3.4.0".to_string());
+        e.latest_download_url = Some("https://example.invalid/AnvilWrite-Setup-v3.4.0.exe".to_string());
+        e.latest_is_setup = true;
+    }
+    if let Some(e) = app.app_entry_mut(AppId::AnvilPress) {
+        e.installed = Some(InstalledInfo {
+            exe_path: fake_press,
+            version: Some("1.2.0".to_string()),
+            is_custom_path: false,
+            uninstaller_path: None,
+        });
+        e.latest_version = Some("1.2.0".to_string());
+        e.latest_download_url = Some("https://example.invalid/AnvilPress-Setup-v1.2.0.exe".to_string());
+        e.latest_is_setup = true;
+    }
+
+    assert_eq!(app.outdated_apps(), vec![AppId::AnvilGrid, AppId::AnvilWrite]);
+    assert_eq!(app.total_update_count(), 2);
+
+    // Ana Sayfa güncelleme şeridi ("Tümünü Güncelle (2)") dar ve geniş ekranda çakışmasız çizilmeli
+    for vp in [Vec2::new(820.0, 540.0), Vec2::new(1280.0, 800.0)] {
+        app.active_tab = NavTab::Home;
+        app.active_workspace_folder = None;
+        run_frame(&mut app, &ctx, vp, vec![]);
+        let upd_r = app
+            .last_update_banner_rect
+            .expect("Güncelleme varken Ana Sayfa güncelleme şeridi görünmeli!");
+        assert!(upd_r.max.x <= vp.x + 2.0);
+        assert!(upd_r.height() >= 36.0 && upd_r.height() <= 130.0);
+        let (l, r) = app.last_top_bar_bounds;
+        assert!(l <= r + 1.0);
+
+        app.active_tab = NavTab::Apps;
+        run_frame(&mut app, &ctx, vp, vec![]);
+        assert!(app.last_top_bar_bounds.0 <= app.last_top_bar_bounds.1 + 1.0);
+    }
+
+    // "Tümünü Güncelle" toplu ilerleme akışı (İndiriliyor %... -> Kuruluyor... -> Güncellendi -> BatchFinished)
+    app.update_all_available(&ctx);
+    assert!(app.batch_update.is_running());
+    assert_eq!(app.batch_update.items.len(), 2);
+
+    app.send_test_bg_event(ForgeBgEvent::BatchItemUpdate {
+        target: UpdateTarget::App(AppId::AnvilGrid),
+        state: BatchItemState::Downloading { pct: 48 },
+    });
+    app.send_test_bg_event(ForgeBgEvent::BatchItemUpdate {
+        target: UpdateTarget::App(AppId::AnvilWrite),
+        state: BatchItemState::Installing,
+    });
+
+    app.active_tab = NavTab::Home;
+    run_frame(&mut app, &ctx, Vec2::new(820.0, 540.0), vec![]);
+    let strip_r = app
+        .last_batch_strip_rect
+        .expect("Toplu güncelleme sürerken ilerleme şeridi çizilmeli!");
+    assert!(strip_r.max.x <= 822.0);
+    assert!(app.batch_update.overall_progress() > 0.45);
+    assert_eq!(
+        app.batch_update.items[0].state.status_label_tr(),
+        "İndiriliyor %48..."
+    );
+    assert_eq!(
+        app.batch_update.items[1].state.status_label_tr(),
+        "Kuruluyor..."
+    );
+
+    app.send_test_bg_event(ForgeBgEvent::BatchItemUpdate {
+        target: UpdateTarget::App(AppId::AnvilGrid),
+        state: BatchItemState::Updated,
+    });
+    app.send_test_bg_event(ForgeBgEvent::BatchItemUpdate {
+        target: UpdateTarget::App(AppId::AnvilWrite),
+        state: BatchItemState::Updated,
+    });
+    app.send_test_bg_event(ForgeBgEvent::BatchFinished {
+        updated_count: 2,
+        error_count: 0,
+        has_self_update: false,
+    });
+    run_frame(&mut app, &ctx, Vec2::new(1280.0, 800.0), vec![]);
+    assert!(!app.batch_update.is_running());
+    assert!(app.batch_update.finished);
+    assert_eq!(app.batch_update.completed_count(), 2);
+    assert!(
+        app.status_banner
+            .as_ref()
+            .map(|(m, err)| !*err && m.contains("2 uygulama"))
+            .unwrap_or(false)
+    );
+    app.batch_update.clear();
+
+    // 2. Sabitlenen Klasörler (Workspaces): sabitleme, JSON kalıcılığı, dosya tarama & Workspace görünümü
+    let ws_dir = tmp.path().join("Proje_Calisma_Alani");
+    let sub_dir = ws_dir.join("AltKlasor");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    for name in [
+        "butce.xlsx",
+        "eski_tablo.xls",
+        "veriler.csv",
+        "rapor.docx",
+        "sozlesme.odt",
+        "notlar.rtf",
+        "fatura.pdf",
+        "resim.png",
+        "gecici.tmp",
+    ] {
+        std::fs::write(ws_dir.join(name), b"test-data").unwrap();
+    }
+    std::fs::write(sub_dir.join("Proje_Notu.docx"), b"nested-docx").unwrap();
+
+    // ForgeSettings JSON kalıcılığı + geriye uyumlu #[serde(default)]
+    let mut cfg = ForgeSettings::default();
+    assert!(cfg.pin_folder(ws_dir.clone()));
+    assert!(!cfg.pin_folder(ws_dir.clone()), "Aynı klasör iki kez eklenmemeli!");
+    let serialized = serde_json::to_string(&cfg).unwrap();
+    let parsed: ForgeSettings = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(parsed.pinned_folders, vec![ws_dir.clone()]);
+    let legacy: ForgeSettings = serde_json::from_str(r#"{"theme":"Dark"}"#).unwrap();
+    assert!(legacy.pinned_folders.is_empty());
+
+    // Desteklenen dosyaların taranması (.xlsx/.xls/.csv/.docx/.odt/.rtf/.pdf + alt klasör)
+    let scanned = scan_supported_files_in_folder(&ws_dir, MAX_PINNED_FOLDER_SCAN_FILES);
+    assert_eq!(scanned.len(), 8, "Desteklenmeyen .png/.tmp hariç 8 dosya taranmalı!");
+    assert!(scanned.iter().any(|f| f.file_name == "sozlesme.odt" && f.app == AppId::AnvilWrite));
+    assert!(scanned.iter().any(|f| f.file_name == "eski_tablo.xls" && f.app == AppId::AnvilGrid));
+    assert!(scanned.iter().any(|f| f.file_name == "fatura.pdf" && f.app == AppId::AnvilPress));
+    assert!(scanned.iter().any(|f| f.file_name == "Proje_Notu.docx" && f.relative_dir == "AltKlasor"));
+    assert_eq!(scan_supported_files_in_folder(&ws_dir, 3).len(), 3, "Üst sınır uygulanmalı!");
+
+    assert!(app.pin_folder(ws_dir.clone()));
+    app.open_workspace_folder(ws_dir.clone());
+    assert_eq!(app.workspace_files.len(), 8);
+
+    for vp in [Vec2::new(820.0, 540.0), Vec2::new(1280.0, 800.0)] {
+        run_frame(&mut app, &ctx, vp, vec![]);
+        assert_eq!(app.last_workspace_row_rects.len(), 8);
+        for r in &app.last_workspace_row_rects {
+            assert!(r.max.x <= vp.x + 2.0, "Workspace satırı sağdan taştı: {:?}", r);
+            assert!((r.height() - 46.0).abs() <= 1.0);
+        }
+        for pair in app.last_workspace_row_rects.windows(2) {
+            let gap = pair[1].min.y - pair[0].max.y;
+            assert!((0.0..=6.0).contains(&gap), "Workspace satırları çakıştı: gap={}", gap);
+        }
+    }
+
+    // 3. Global Ctrl+K Komut Paleti: 4 kategoride arama + bulanık eşleştirme + klavye + dar/geniş sıfır çakışma
+    let recent_file = tmp.path().join("Son_Rapor_2026.xlsx");
+    std::fs::write(&recent_file, b"xlsx").unwrap();
+    app.recent_files = vec![RecentFileEntry {
+        path: recent_file.clone(),
+        file_name: "Son_Rapor_2026.xlsx".to_string(),
+        folder_display: tmp.path().to_string_lossy().to_string(),
+        app: AppId::AnvilGrid,
+        pinned: false,
+        exists: true,
+        size_bytes: Some(4096),
+        modified_secs: Some(1_700_000_000),
+    }];
+
+    assert!(fuzzy_match_score("AnvilGrid", "agrd").is_some());
+    assert!(fuzzy_match_score("Proje_Notu.docx", "prjnt").is_some());
+
+    let app_hits = app.collect_palette_entries("AnvilPress");
+    assert!(app_hits.iter().any(|e| e.category == PaletteCategory::App && e.title.contains("AnvilPress")));
+
+    let tpl_hits = app.collect_palette_entries("Akademik");
+    assert!(tpl_hits.iter().any(|e| e.category == PaletteCategory::Template && e.title.contains("Akademik")));
+
+    let recent_hits = app.collect_palette_entries("Son_Rapor");
+    assert!(recent_hits.iter().any(|e| e.category == PaletteCategory::RecentFile && e.title == "Son_Rapor_2026.xlsx"));
+
+    let pinned_hits = app.collect_palette_entries("sozlesme");
+    assert!(pinned_hits.iter().any(|e| e.category == PaletteCategory::PinnedFolderFile && e.title == "sozlesme.odt"));
+
+    let fuzzy_hits = app.collect_palette_entries("prjnt");
+    assert!(fuzzy_hits.iter().any(|e| e.category == PaletteCategory::PinnedFolderFile && e.title == "Proje_Notu.docx"));
+
+    // Dar (820x540) ve Geniş (1280x800) pencerelerde Ctrl+K açma, ArrowDown/ArrowUp, Escape
+    for vp in [Vec2::new(820.0, 540.0), Vec2::new(1280.0, 800.0)] {
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vp)),
+                modifiers: Modifiers::CTRL,
+                events: vec![Event::Key {
+                    key: Key::K,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                }],
+                ..Default::default()
+            },
+            |c| app.render_frame(c),
+        );
+        assert!(app.command_palette_open);
+        assert!(app.last_palette_item_count >= 10);
+        let pr = app
+            .last_palette_rect
+            .expect("Komut paleti açıkken last_palette_rect ölçülmeli!");
+        assert!(pr.min.x >= 0.0 && pr.max.x <= vp.x + 2.0, "Palet yatayda taştı: {:?} vs {:?}", pr, vp);
+        assert!(pr.min.y >= 0.0 && pr.max.y <= vp.y + 2.0, "Palet dikeyde taştı: {:?} vs {:?}", pr, vp);
+
+        run_frame(
+            &mut app,
+            &ctx,
+            vp,
+            vec![Event::Key {
+                key: Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.command_selected, 1);
+
+        run_frame(
+            &mut app,
+            &ctx,
+            vp,
+            vec![Event::Key {
+                key: Key::ArrowUp,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.command_selected, 0);
+
+        run_frame(
+            &mut app,
+            &ctx,
+            vp,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!app.command_palette_open);
+    }
+
+    // Klasör sabitlemesini kaldırma
+    assert!(app.unpin_folder(&ws_dir));
+    assert!(!app.settings.is_folder_pinned(&ws_dir));
+    assert!(app.active_workspace_folder.is_none());
 }

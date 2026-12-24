@@ -85,7 +85,7 @@ impl AppId {
     pub fn supported_extensions(self) -> &'static [&'static str] {
         match self {
             Self::AnvilGrid => &["xlsx", "xlsm", "xlsb", "xls", "csv", "tsv", "ods"],
-            Self::AnvilWrite => &["docx", "awdoc", "rtf", "md", "markdown", "txt"],
+            Self::AnvilWrite => &["docx", "odt", "awdoc", "rtf", "md", "markdown", "txt"],
             Self::AnvilPress => &["pdf"],
         }
     }
@@ -253,6 +253,71 @@ pub fn fold_turkish_search(s: &str) -> String {
     out
 }
 
+/// Türkçe duyarlı alt-dize ve bulanık (fuzzy) eşleştirme puanlayıcısı.
+/// Eşleşme varsa yüksekten düşüğe sıralanabilir pozitif bir puan döner.
+pub fn fuzzy_match_score(haystack: &str, query: &str) -> Option<i32> {
+    let q = fold_turkish_search(query.trim());
+    if q.is_empty() {
+        return Some(0);
+    }
+    let h = fold_turkish_search(haystack);
+    if h == q {
+        return Some(1000);
+    }
+    if h.starts_with(&q) {
+        return Some(820 - (h.chars().count().min(200) as i32));
+    }
+    if let Some(byte_pos) = h.find(&q) {
+        let char_pos = h[..byte_pos].chars().count().min(200) as i32;
+        let boundary_bonus = if byte_pos == 0 {
+            40
+        } else {
+            let prev = h[..byte_pos].chars().last().unwrap_or(' ');
+            if matches!(prev, ' ' | '_' | '-' | '/' | '\\' | '.' | '·' | '—') {
+                35
+            } else {
+                0
+            }
+        };
+        return Some(560 + boundary_bonus - char_pos);
+    }
+
+    // Sıralı karakter (fuzzy subsequence) eşleşmesi
+    let q_chars: Vec<char> = q.chars().collect();
+    let h_chars: Vec<char> = h.chars().collect();
+    if q_chars.len() > h_chars.len() {
+        return None;
+    }
+    let mut qi = 0usize;
+    let mut score = 120_i32;
+    let mut prev_match_idx: Option<usize> = None;
+    for (hi, &hc) in h_chars.iter().enumerate() {
+        if hc == q_chars[qi] {
+            if let Some(prev) = prev_match_idx {
+                if hi == prev + 1 {
+                    score += 18;
+                } else {
+                    score -= ((hi - prev).min(12) as i32) * 2;
+                }
+            }
+            if hi == 0
+                || matches!(
+                    h_chars[hi - 1],
+                    ' ' | '_' | '-' | '/' | '\\' | '.' | '·' | '—'
+                )
+            {
+                score += 22;
+            }
+            prev_match_idx = Some(hi);
+            qi += 1;
+            if qi == q_chars.len() {
+                return Some(score.max(1));
+            }
+        }
+    }
+    None
+}
+
 /// Windows dosya yolu tekilleştirme anahtarı (Unicode küçük harf + `\` normalizasyonu).
 pub fn normalize_path_key(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('/', "\\");
@@ -267,7 +332,7 @@ pub fn route_file_to_app(path: &Path) -> Option<AppId> {
         .map(|s| s.to_ascii_lowercase())?;
     match ext.as_str() {
         "xlsx" | "xlsm" | "xlsb" | "xls" | "csv" | "tsv" | "ods" => Some(AppId::AnvilGrid),
-        "docx" | "awdoc" | "rtf" | "md" | "markdown" | "txt" => Some(AppId::AnvilWrite),
+        "docx" | "odt" | "awdoc" | "rtf" | "md" | "markdown" | "txt" => Some(AppId::AnvilWrite),
         "pdf" => Some(AppId::AnvilPress),
         _ => None,
     }

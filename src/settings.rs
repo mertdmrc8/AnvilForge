@@ -24,6 +24,8 @@ pub struct ForgeSettings {
     pub start_with_windows: bool,
     pub minimize_to_tray: bool,
     pub pinned_files: Vec<String>,
+    #[serde(default)]
+    pub pinned_folders: Vec<PathBuf>,
     pub hidden_recent_files: Vec<String>,
     pub custom_app_paths: HashMap<AppId, PathBuf>,
 }
@@ -39,6 +41,7 @@ impl Default for ForgeSettings {
             start_with_windows: false,
             minimize_to_tray: false,
             pinned_files: Vec::new(),
+            pinned_folders: Vec::new(),
             hidden_recent_files: Vec::new(),
             custom_app_paths: HashMap::new(),
         }
@@ -170,6 +173,38 @@ impl ForgeSettings {
         self.hidden_recent_files.retain(|h| h != &key);
         if self.hidden_recent_files.len() != before {
             self.save();
+        }
+    }
+
+    pub fn is_folder_pinned(&self, folder: &Path) -> bool {
+        let key = normalize_path_key(folder);
+        !key.is_empty()
+            && self
+                .pinned_folders
+                .iter()
+                .any(|p| normalize_path_key(p) == key)
+    }
+
+    pub fn pin_folder(&mut self, folder: PathBuf) -> bool {
+        let key = normalize_path_key(&folder);
+        if key.is_empty() || self.is_folder_pinned(&folder) {
+            return false;
+        }
+        self.pinned_folders.push(folder);
+        self.save();
+        true
+    }
+
+    pub fn unpin_folder(&mut self, folder: &Path) -> bool {
+        let key = normalize_path_key(folder);
+        let before = self.pinned_folders.len();
+        self.pinned_folders
+            .retain(|p| normalize_path_key(p) != key);
+        if self.pinned_folders.len() != before {
+            self.save();
+            true
+        } else {
+            false
         }
     }
 }

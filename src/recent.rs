@@ -272,3 +272,179 @@ pub fn filter_recent_entries<'a>(
         })
         .collect()
 }
+
+/// Sabitlenen klasörler için taranan maksimum desteklenen dosya sınırı (düşük RAM ve anlık arama).
+pub const MAX_PINNED_FOLDER_SCAN_FILES: usize = 200;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceFileEntry {
+    pub path: PathBuf,
+    pub file_name: String,
+    pub relative_dir: String,
+    pub folder_root: PathBuf,
+    pub folder_name: String,
+    pub app: AppId,
+    pub size_bytes: Option<u64>,
+    pub modified_secs: Option<u64>,
+}
+
+impl WorkspaceFileEntry {
+    pub fn size_display(&self) -> String {
+        match self.size_bytes {
+            Some(b) if b >= 1_048_576 => format!("{:.1} MB", b as f64 / 1_048_576.0),
+            Some(b) if b >= 1024 => format!("{:.0} KB", b as f64 / 1024.0),
+            Some(b) => format!("{} B", b),
+            None => "—".to_string(),
+        }
+    }
+}
+
+pub fn folder_display_name(folder: &Path) -> String {
+    folder
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| folder.to_string_lossy().to_string())
+}
+
+fn should_skip_subdir(name: &str) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "node_modules" | "target" | "__pycache__" | "$recycle.bin" | "system volume information"
+    )
+}
+
+/// Sabitlenen bir klasördeki desteklenen belgeleri/tabloları/PDF'leri sığ BFS (derinlik <= 2) ile tarar.
+/// Maksimum `max_files` sınırına ulaşınca durarak anlık yanıt ve düşük RAM garanti eder.
+pub fn scan_supported_files_in_folder(folder: &Path, max_files: usize) -> Vec<WorkspaceFileEntry> {
+    if max_files == 0 || !folder.is_dir() {
+        return Vec::new();
+    }
+    let root_name = folder_display_name(folder);
+    let mut out: Vec<WorkspaceFileEntry> = Vec::new();
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> = std::collections::VecDeque::new();
+    queue.push_back((folder.to_path_buf(), 0));
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if out.len() >= max_files {
+            break;
+        }
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        for entry in read_dir.flatten() {
+            if out.len() >= max_files {
+                break;
+            }
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if depth < 2 {
+                    let dname = entry.file_name();
+                    let dname_str = dname.to_string_lossy();
+                    if !should_skip_subdir(&dname_str) {
+                        subdirs.push(path);
+                    }
+                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let Some(app) = route_file_to_app(&path) else {
+                continue;
+            };
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Adsız Dosya")
+                .to_string();
+            let relative_dir = path
+                .parent()
+                .and_then(|p| p.strip_prefix(folder).ok())
+                .map(|rel| rel.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let meta = entry.metadata().ok();
+            let size_bytes = meta.as_ref().map(|m| m.len());
+            let modified_secs = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+
+            out.push(WorkspaceFileEntry {
+                path,
+                file_name,
+                relative_dir,
+                folder_root: folder.to_path_buf(),
+                folder_name: root_name.clone(),
+                app,
+                size_bytes,
+                modified_secs,
+            });
+        }
+        for sd in subdirs {
+            queue.push_back((sd, depth + 1));
+        }
+    }
+
+    out.sort_by(|a, b| {
+        b.modified_secs
+            .cmp(&a.modified_secs)
+            .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()))
+    });
+    out
+}
+
+/// Tüm sabitlenen klasörlerdeki desteklenen dosyaları tekilleştirerek toplar (toplam <= `max_total`).
+pub fn scan_all_pinned_folders(
+    folders: &[PathBuf],
+    max_total: usize,
+) -> Vec<WorkspaceFileEntry> {
+    if max_total == 0 || folders.is_empty() {
+        return Vec::new();
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut all: Vec<WorkspaceFileEntry> = Vec::new();
+    for folder in folders {
+        if all.len() >= max_total {
+            break;
+        }
+        let remaining = max_total - all.len();
+        for item in scan_supported_files_in_folder(folder, remaining) {
+            let key = normalize_path_key(&item.path);
+            if !key.is_empty() && seen.insert(key) {
+                all.push(item);
+                if all.len() >= max_total {
+                    break;
+                }
+            }
+        }
+    }
+    all
+}
+
+pub fn filter_workspace_entries<'a>(
+    entries: &'a [WorkspaceFileEntry],
+    app_filter: Option<AppId>,
+    query: &str,
+) -> Vec<&'a WorkspaceFileEntry> {
+    let q = fold_turkish_search(query.trim());
+    entries
+        .iter()
+        .filter(|e| app_filter.map(|a| e.app == a).unwrap_or(true))
+        .filter(|e| {
+            q.is_empty()
+                || fold_turkish_search(&e.file_name).contains(&q)
+                || fold_turkish_search(&e.relative_dir).contains(&q)
+                || fold_turkish_search(e.app.name()).contains(&q)
+        })
+        .collect()
+}

@@ -16,6 +16,9 @@ pub enum Icon {
     Close,
     ThemeSun,
     ThemeMoon,
+    Plus,
+    Download,
+    Check,
 }
 
 fn fluent_glyph(icon: Icon) -> &'static str {
@@ -32,6 +35,9 @@ fn fluent_glyph(icon: Icon) -> &'static str {
         Icon::Close => "\u{E8BB}",
         Icon::ThemeSun => "\u{E706}",
         Icon::ThemeMoon => "\u{E708}",
+        Icon::Plus => "\u{E710}",
+        Icon::Download => "\u{E896}",
+        Icon::Check => "\u{E73E}",
     }
 }
 
@@ -144,6 +150,20 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.circle_stroke(p(-0.5, 0.0), 4.8 * u, st);
             painter.line_segment([p(1.5, -3.5), p(0.0, 0.0)], st);
             painter.line_segment([p(0.0, 0.0), p(2.2, 3.6)], st);
+        }
+        Icon::Plus => {
+            painter.line_segment([p(-4.6, 0.0), p(4.6, 0.0)], st);
+            painter.line_segment([p(0.0, -4.6), p(0.0, 4.6)], st);
+        }
+        Icon::Download => {
+            painter.line_segment([p(0.0, -5.2), p(0.0, 2.2)], st);
+            painter.line_segment([p(-3.2, -0.8), p(0.0, 2.4)], st);
+            painter.line_segment([p(3.2, -0.8), p(0.0, 2.4)], st);
+            painter.line_segment([p(-5.0, 4.8), p(5.0, 4.8)], st);
+        }
+        Icon::Check => {
+            painter.line_segment([p(-4.6, 0.4), p(-1.4, 3.8)], st);
+            painter.line_segment([p(-1.4, 3.8), p(5.0, -3.6)], st);
         }
     }
 }

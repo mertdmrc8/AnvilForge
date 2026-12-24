@@ -63,6 +63,100 @@ impl UpdateTarget {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BatchItemState {
+    Queued,
+    Downloading { pct: u8 },
+    ReadyToInstall,
+    Installing,
+    Updated,
+    Error(String),
+}
+
+impl BatchItemState {
+    pub fn status_label_tr(&self) -> String {
+        match self {
+            Self::Queued => "Bekliyor...".to_string(),
+            Self::Downloading { pct } => format!("İndiriliyor %{}...", (*pct).min(100)),
+            Self::ReadyToInstall => "Sırada...".to_string(),
+            Self::Installing => "Kuruluyor...".to_string(),
+            Self::Updated => "Güncellendi".to_string(),
+            Self::Error(_) => "Hata".to_string(),
+        }
+    }
+
+    pub fn progress_fraction(&self) -> f32 {
+        match self {
+            Self::Queued => 0.0,
+            Self::Downloading { pct } => ((*pct).min(100) as f32 / 100.0) * 0.70,
+            Self::ReadyToInstall => 0.75,
+            Self::Installing => 0.88,
+            Self::Updated | Self::Error(_) => 1.0,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Updated | Self::Error(_))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchItemProgress {
+    pub target: UpdateTarget,
+    pub state: BatchItemState,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BatchUpdateState {
+    pub active: bool,
+    pub finished: bool,
+    pub items: Vec<BatchItemProgress>,
+}
+
+impl BatchUpdateState {
+    pub fn start(&mut self, targets: impl IntoIterator<Item = UpdateTarget>) {
+        self.items = targets
+            .into_iter()
+            .map(|target| BatchItemProgress {
+                target,
+                state: BatchItemState::Queued,
+            })
+            .collect();
+        self.active = !self.items.is_empty();
+        self.finished = false;
+    }
+
+    pub fn set_state(&mut self, target: UpdateTarget, state: BatchItemState) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.target == target) {
+            item.state = state;
+        } else {
+            self.items.push(BatchItemProgress { target, state });
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.active && !self.finished
+    }
+
+    pub fn overall_progress(&self) -> f32 {
+        if self.items.is_empty() {
+            return 0.0;
+        }
+        let sum: f32 = self.items.iter().map(|i| i.state.progress_fraction()).sum();
+        (sum / self.items.len() as f32).clamp(0.0, 1.0)
+    }
+
+    pub fn completed_count(&self) -> usize {
+        self.items.iter().filter(|i| i.state.is_terminal()).count()
+    }
+
+    pub fn clear(&mut self) {
+        self.active = false;
+        self.finished = false;
+        self.items.clear();
+    }
+}
+
 #[derive(Debug)]
 pub enum ForgeBgEvent {
     ReleaseChecked {
@@ -84,6 +178,15 @@ pub enum ForgeBgEvent {
     InstallError {
         target: UpdateTarget,
         error: String,
+    },
+    BatchItemUpdate {
+        target: UpdateTarget,
+        state: BatchItemState,
+    },
+    BatchFinished {
+        updated_count: usize,
+        error_count: usize,
+        has_self_update: bool,
     },
 }
 
@@ -200,6 +303,190 @@ pub fn check_all_releases_async(generation: u64, tx: Sender<ForgeBgEvent>, ctx: 
     targets.len()
 }
 
+/// Kurulum paketini akışlı olarak indirir, canlı ilerleme yüzdesini bildirir ve benzersiz geçici dosyaya yazar.
+fn download_installer_to_temp<F>(
+    target: UpdateTarget,
+    download_url: &str,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(u8),
+{
+    let agent = build_https_agent()?;
+    let resp = agent
+        .get(download_url)
+        .set("User-Agent", &format!("AnvilForge/{}", CURRENT_VERSION))
+        .call()
+        .map_err(|e| format!("İndirme hatası: {}", e))?;
+
+    let content_len = resp
+        .header("Content-Length")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0 && n <= MAX_INSTALLER_BYTES);
+
+    let mut reader = resp.into_reader().take(MAX_INSTALLER_BYTES + 1);
+    let initial_cap = content_len
+        .map(|n| (n as usize).min(16 * 1024 * 1024))
+        .unwrap_or(6 * 1024 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    let mut buf = [0u8; 64 * 1024];
+    let mut last_pct: u8 = 0;
+    on_progress(0);
+
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Akış okuma hatası: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        if (bytes.len() as u64) > MAX_INSTALLER_BYTES {
+            return Err("İndirilen kurulum dosyası boyut sınırını aştı.".to_string());
+        }
+        let pct: u8 = if let Some(total) = content_len {
+            (((bytes.len() as u64).saturating_mul(100)) / total).min(99) as u8
+        } else {
+            // Content-Length yoksa tahmini yumuşak ilerleme (en fazla %95)
+            ((bytes.len() as u64 / (128 * 1024)).min(95)) as u8
+        };
+        if pct >= last_pct.saturating_add(2) {
+            last_pct = pct;
+            on_progress(pct);
+        }
+    }
+
+    if bytes.len() < 100_000 || (bytes.len() as u64) > MAX_INSTALLER_BYTES {
+        return Err("İndirilen kurulum dosyası boyut doğrulamasından geçemedi.".to_string());
+    }
+    on_progress(100);
+
+    let dir = std::env::temp_dir().join("AnvilForge_Downloads");
+    let _ = std::fs::create_dir_all(&dir);
+    let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = format!(
+        "{}_setup_{}_{}.exe",
+        target.setup_prefix(),
+        std::process::id(),
+        seq
+    );
+    let out_path: PathBuf = dir.join(fname);
+    std::fs::write(&out_path, &bytes)
+        .map_err(|e| format!("Geçici dosya yazılamadı: {}", e))?;
+    Ok(out_path)
+}
+
+/// Birden fazla güncel olmayan uygulamayı paralel indirme iş parçacıklarıyla indirir,
+/// ardından Inno Setup sessiz kurulumlarını (`/VERYSILENT /NORESTART`) çakışmasız biçimde sırayla çalıştırır.
+pub fn start_batch_parallel_update(
+    jobs: Vec<(UpdateTarget, String)>,
+    tx: Sender<ForgeBgEvent>,
+    ctx: egui::Context,
+) {
+    std::thread::spawn(move || {
+        let mut handles = Vec::with_capacity(jobs.len());
+        for (target, url) in jobs {
+            let tx_c = tx.clone();
+            let ctx_c = ctx.clone();
+            let handle = std::thread::spawn(move || {
+                let _ = tx_c.send(ForgeBgEvent::BatchItemUpdate {
+                    target,
+                    state: BatchItemState::Downloading { pct: 0 },
+                });
+                ctx_c.request_repaint();
+
+                let dl_res = download_installer_to_temp(target, &url, |pct| {
+                    let _ = tx_c.send(ForgeBgEvent::BatchItemUpdate {
+                        target,
+                        state: BatchItemState::Downloading { pct },
+                    });
+                    ctx_c.request_repaint();
+                });
+
+                match dl_res {
+                    Ok(path) => {
+                        let _ = tx_c.send(ForgeBgEvent::BatchItemUpdate {
+                            target,
+                            state: BatchItemState::ReadyToInstall,
+                        });
+                        ctx_c.request_repaint();
+                        Ok((target, path))
+                    }
+                    Err(e) => {
+                        let _ = tx_c.send(ForgeBgEvent::BatchItemUpdate {
+                            target,
+                            state: BatchItemState::Error(e.clone()),
+                        });
+                        ctx_c.request_repaint();
+                        Err((target, e))
+                    }
+                }
+            });
+            handles.push(handle);
+        }
+
+        let mut downloaded: Vec<(UpdateTarget, PathBuf)> = Vec::new();
+        let mut error_count = 0usize;
+        for h in handles {
+            match h.join() {
+                Ok(Ok(pair)) => downloaded.push(pair),
+                Ok(Err(_)) => error_count += 1,
+                Err(_) => error_count += 1,
+            }
+        }
+
+        // Anvil Forge kendi güncellemesi uygulamayı kapattığı için daima en sonda çalıştırılır.
+        downloaded.sort_by_key(|(t, _)| usize::from(*t == UpdateTarget::Forge));
+
+        let mut updated_count = 0usize;
+        let mut has_self_update = false;
+        for (target, out_path) in downloaded {
+            let is_self_update = target == UpdateTarget::Forge;
+            let _ = tx.send(ForgeBgEvent::BatchItemUpdate {
+                target,
+                state: BatchItemState::Installing,
+            });
+            ctx.request_repaint();
+
+            let wait_for_exit = !is_self_update;
+            match launch_setup_elevated_win32_with_args(
+                &out_path,
+                wait_for_exit,
+                "/VERYSILENT /NORESTART /CLOSEAPPLICATIONS",
+            ) {
+                Ok(()) => {
+                    if wait_for_exit {
+                        let _ = std::fs::remove_file(&out_path);
+                    } else {
+                        has_self_update = true;
+                    }
+                    updated_count += 1;
+                    let _ = tx.send(ForgeBgEvent::BatchItemUpdate {
+                        target,
+                        state: BatchItemState::Updated,
+                    });
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&out_path);
+                    error_count += 1;
+                    let _ = tx.send(ForgeBgEvent::BatchItemUpdate {
+                        target,
+                        state: BatchItemState::Error(e),
+                    });
+                }
+            }
+            ctx.request_repaint();
+        }
+
+        let _ = tx.send(ForgeBgEvent::BatchFinished {
+            updated_count,
+            error_count,
+            has_self_update,
+        });
+        ctx.request_repaint();
+    });
+}
+
 /// Seçili uygulama (veya Forge'un kendisi) için Setup kurulum paketini indirip Win32 UAC ile çalıştırır.
 pub fn download_and_install_async(
     target: UpdateTarget,
@@ -214,68 +501,20 @@ pub fn download_and_install_async(
         });
         ctx.request_repaint();
 
-        let agent = match build_https_agent() {
-            Ok(a) => a,
-            Err(e) => {
-                let _ = tx.send(ForgeBgEvent::InstallError { target, error: e });
+        let out_path = match download_installer_to_temp(target, &download_url, |pct| {
+            let _ = tx.send(ForgeBgEvent::InstallProgress {
+                target,
+                status: format!("İndiriliyor %{}...", pct),
+            });
+            ctx.request_repaint();
+        }) {
+            Ok(p) => p,
+            Err(error) => {
+                let _ = tx.send(ForgeBgEvent::InstallError { target, error });
                 ctx.request_repaint();
                 return;
             }
         };
-
-        let resp = match agent
-            .get(&download_url)
-            .set("User-Agent", &format!("AnvilForge/{}", CURRENT_VERSION))
-            .call()
-        {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = tx.send(ForgeBgEvent::InstallError {
-                    target,
-                    error: format!("İndirme hatası: {}", e),
-                });
-                ctx.request_repaint();
-                return;
-            }
-        };
-
-        let mut reader = resp.into_reader().take(MAX_INSTALLER_BYTES + 1);
-        let mut bytes = Vec::with_capacity(6 * 1024 * 1024);
-        if let Err(e) = reader.read_to_end(&mut bytes) {
-            let _ = tx.send(ForgeBgEvent::InstallError {
-                target,
-                error: format!("Akış okuma hatası: {}", e),
-            });
-            ctx.request_repaint();
-            return;
-        }
-        if bytes.len() < 100_000 || (bytes.len() as u64) > MAX_INSTALLER_BYTES {
-            let _ = tx.send(ForgeBgEvent::InstallError {
-                target,
-                error: "İndirilen kurulum dosyası boyut doğrulamasından geçemedi.".to_string(),
-            });
-            ctx.request_repaint();
-            return;
-        }
-
-        let dir = std::env::temp_dir().join("AnvilForge_Downloads");
-        let _ = std::fs::create_dir_all(&dir);
-        let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let fname = format!(
-            "{}_setup_{}_{}.exe",
-            target.setup_prefix(),
-            std::process::id(),
-            seq
-        );
-        let out_path: PathBuf = dir.join(fname);
-        if let Err(e) = std::fs::write(&out_path, &bytes) {
-            let _ = tx.send(ForgeBgEvent::InstallError {
-                target,
-                error: format!("Geçici dosya yazılamadı: {}", e),
-            });
-            ctx.request_repaint();
-            return;
-        }
 
         let is_self_update = target == UpdateTarget::Forge;
         let _ = tx.send(ForgeBgEvent::InstallProgress {
@@ -289,7 +528,7 @@ pub fn download_and_install_async(
         ctx.request_repaint();
 
         // Kendi güncellememizde beklemeyiz (Forge kapanmalı ki setup üzerine yazabilsin);
-        // AnvilGrid / AnvilWrite kurulumunda Inno Setup bitene kadar bekleriz ki sürüm hemen güncellensin!
+        // AnvilGrid / AnvilWrite / AnvilPress kurulumunda Inno Setup bitene kadar bekleriz ki sürüm hemen güncellensin!
         let wait_for_exit = !is_self_update;
         match launch_setup_elevated_win32(&out_path, wait_for_exit) {
             Ok(()) => {
@@ -340,6 +579,14 @@ pub fn uninstall_app_async(
 
 /// PowerShell kabuğu kullanmadan doğrudan Win32 `ShellExecuteExW("runas")` ile Inno Setup çalıştırır.
 fn launch_setup_elevated_win32(path: &PathBuf, wait_for_exit: bool) -> Result<(), String> {
+    launch_setup_elevated_win32_with_args(path, wait_for_exit, "/SILENT /CLOSEAPPLICATIONS")
+}
+
+fn launch_setup_elevated_win32_with_args(
+    path: &PathBuf,
+    wait_for_exit: bool,
+    args: &str,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::ffi::OsStr;
@@ -383,7 +630,7 @@ fn launch_setup_elevated_win32(path: &PathBuf, wait_for_exit: bool) -> Result<()
         };
         let verb = to_w("runas");
         let file = to_w(&path.to_string_lossy());
-        let params = to_w("/SILENT /CLOSEAPPLICATIONS");
+        let params = to_w(args);
 
         let mut sei = ShellExecuteInfoW {
             cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
@@ -421,7 +668,7 @@ fn launch_setup_elevated_win32(path: &PathBuf, wait_for_exit: bool) -> Result<()
     }
     #[cfg(not(windows))]
     {
-        let _ = (path, wait_for_exit);
+        let _ = (path, wait_for_exit, args);
         Ok(())
     }
 }
