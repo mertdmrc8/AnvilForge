@@ -13,10 +13,15 @@ use crate::catalog::{
 use crate::default_apps::{
     default_app_registry_entries, default_extensions_for_app, prog_id_for_ext,
 };
+use crate::diagnostics::{
+    clean_cache_in, compute_app_footprints_with_forge, scan_cleanable_cache_in,
+    startup_registry_entry, AUTOSTART_RUN_SUBKEY, AUTOSTART_VALUE_NAME,
+};
 use crate::feedback::{
     build_feedback_markdown, build_github_issue_url, detect_os_label, FeedbackCategory,
     FeedbackDraft, FeedbackTargetApp,
 };
+use crate::preview::inspect_file_preview;
 use crate::profile_sync::{
     export_profile_zip_from, import_profile_zip_into, validate_archive_entry_path, ProfileManifest,
     ProfileRoots, PROFILE_FORMAT_VERSION,
@@ -947,7 +952,7 @@ fn test_v160_profile_backup_restore_bridge_and_feedback_modal() {
         let mf_entry = archive.by_name("manifest.json").unwrap();
         let manifest: ProfileManifest = serde_json::from_reader(mf_entry).unwrap();
         assert_eq!(manifest.format_version, PROFILE_FORMAT_VERSION);
-        assert_eq!(manifest.forge_version, "1.6.0");
+        assert_eq!(manifest.forge_version, crate::updater::CURRENT_VERSION);
         assert_eq!(manifest.apps.len(), 4);
         assert_eq!(manifest.files.len(), 6);
     }
@@ -1092,7 +1097,7 @@ fn test_v160_profile_backup_restore_bridge_and_feedback_modal() {
     }
 
     let diag = app.collect_system_diagnostics();
-    assert_eq!(diag.forge_version, "1.6.0");
+    assert_eq!(diag.forge_version, crate::updater::CURRENT_VERSION);
     assert_eq!(diag.grid_version, "v8.9.0");
     assert_eq!(diag.gpu_multisampling, 0);
 
@@ -1118,7 +1123,10 @@ fn test_v160_profile_backup_restore_bridge_and_feedback_modal() {
             let md = build_feedback_markdown(&draft, Some(&diag));
             assert!(md.contains(target.name()));
             assert!(md.contains(cat.label_tr()));
-            assert!(md.contains("AnvilForge:** v1.6.0"));
+            assert!(md.contains(&format!(
+                "AnvilForge:** v{}",
+                crate::updater::CURRENT_VERSION
+            )));
             assert!(md.contains("multisampling=0"));
 
             let md_lower = md.to_lowercase();
@@ -1351,5 +1359,465 @@ fn test_v160_default_app_registry_entries_all_three_apps_no_host_mutation() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn test_v170_file_preview_diagnostics_cache_clean_and_autostart() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.7.0");
+
+    let forbidden = [
+        "anvil office suite",
+        "ms word",
+        "ms excel",
+        "ms office",
+        "tugbay",
+    ];
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // ---------------------------------------------------------------------
+    // 1. Akıllı Dosya Önizleme (`inspect_file_preview`: xlsx, docx, odt, pdf, csv)
+    // ---------------------------------------------------------------------
+    let write_zip = |path: &Path, entry_name: &str, body: &str| {
+        let f = std::fs::File::create(path).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zw.start_file(entry_name, opts).unwrap();
+        zw.write_all(body.as_bytes()).unwrap();
+        zw.finish().unwrap();
+    };
+
+    // 1a. .xlsx (xl/workbook.xml)
+    let xlsx_path = tmp.path().join("Butce_2026.xlsx");
+    write_zip(
+        &xlsx_path,
+        "xl/workbook.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheets>
+    <sheet name="Özet Tablo" sheetId="1" r:id="rId1"/>
+    <sheet name="Gelir &amp; Gider" sheetId="2" r:id="rId2"/>
+    <sheet name="İstanbul Şubesi" sheetId="3" r:id="rId3"/>
+  </sheets>
+</workbook>"#,
+    );
+    let prev_xlsx = inspect_file_preview(&xlsx_path);
+    assert_eq!(prev_xlsx.extension, "xlsx");
+    assert_eq!(prev_xlsx.target_app, Some(AppId::AnvilGrid));
+    assert!(prev_xlsx.size_bytes > 0);
+    assert!(prev_xlsx.summary_badges.iter().any(|b| b == "3 Sayfa"));
+    assert!(prev_xlsx.excerpt_lines.iter().any(|l| l.contains("Özet Tablo")));
+    assert!(prev_xlsx.excerpt_lines.iter().any(|l| l.contains("Gelir & Gider")));
+    assert!(prev_xlsx.excerpt_lines.iter().any(|l| l.contains("İstanbul Şubesi")));
+
+    // 1b. .docx (word/document.xml)
+    let docx_path = tmp.path().join("Proje_Raporu.docx");
+    write_zip(
+        &docx_path,
+        "word/document.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Anvil Ekosistem Raporu</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Türkçe karakter testi: Şğüöçİı &amp; özet.</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Üçüncü paragraf satırı.</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#,
+    );
+    let prev_docx = inspect_file_preview(&docx_path);
+    assert_eq!(prev_docx.extension, "docx");
+    assert_eq!(prev_docx.target_app, Some(AppId::AnvilWrite));
+    assert!(prev_docx.summary_badges.iter().any(|b| b == "3 Paragraf"));
+    assert!(prev_docx
+        .excerpt_lines
+        .iter()
+        .any(|l| l.contains("Anvil Ekosistem Raporu")));
+    assert!(prev_docx
+        .excerpt_lines
+        .iter()
+        .any(|l| l.contains("Şğüöçİı & özet.")));
+
+    // 1c. .odt (content.xml)
+    let odt_path = tmp.path().join("Notlar.odt");
+    write_zip(
+        &odt_path,
+        "content.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:body><office:text>
+    <text:h text:outline-level="1">Toplantı Başlığı</text:h>
+    <text:p>İlk <text:span>açık belge</text:span> paragrafı.</text:p>
+  </office:text></office:body>
+</office:document-content>"#,
+    );
+    let prev_odt = inspect_file_preview(&odt_path);
+    assert_eq!(prev_odt.extension, "odt");
+    assert_eq!(prev_odt.target_app, Some(AppId::AnvilWrite));
+    assert!(prev_odt.summary_badges.iter().any(|b| b == "2 Paragraf"));
+    assert!(prev_odt
+        .excerpt_lines
+        .iter()
+        .any(|l| l.contains("Toplantı Başlığı")));
+    assert!(prev_odt
+        .excerpt_lines
+        .iter()
+        .any(|l| l.contains("İlk açık belge paragrafı.")));
+
+    // 1d. .pdf (header version, /Type /Page count excluding /Pages, and /Title)
+    let pdf_path = tmp.path().join("Katalog.pdf");
+    let fake_pdf = concat!(
+        "%PDF-1.7\n",
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        "2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >> endobj\n",
+        "3 0 obj << /Type /Page /Parent 2 0 R >> endobj\n",
+        "4 0 obj << /Type /Page /Parent 2 0 R >> endobj\n",
+        "5 0 obj << /Type /Page /Parent 2 0 R >> endobj\n",
+        "6 0 obj << /Title (Anvil Yillik Katalog 2026) >> endobj\n",
+        "%%EOF\n"
+    );
+    std::fs::write(&pdf_path, fake_pdf.as_bytes()).unwrap();
+    let prev_pdf = inspect_file_preview(&pdf_path);
+    assert_eq!(prev_pdf.extension, "pdf");
+    assert_eq!(prev_pdf.target_app, Some(AppId::AnvilPress));
+    assert!(prev_pdf.summary_badges.iter().any(|b| b == "PDF 1.7"));
+    assert!(prev_pdf.summary_badges.iter().any(|b| b.contains("3 Sayfa")));
+    assert!(prev_pdf
+        .excerpt_lines
+        .iter()
+        .any(|l| l.contains("Anvil Yillik Katalog 2026")));
+
+    // 1e. .csv (lines + columns)
+    let csv_path = tmp.path().join("Stok.csv");
+    std::fs::write(
+        &csv_path,
+        "Urun;Adet;BirimFiyat;Toplam\nCelik;12;450;5400\nBakir;8;320;2560\nAluminyum;5;210;1050\n",
+    )
+    .unwrap();
+    let prev_csv = inspect_file_preview(&csv_path);
+    assert_eq!(prev_csv.extension, "csv");
+    assert_eq!(prev_csv.target_app, Some(AppId::AnvilGrid));
+    assert!(prev_csv.summary_badges.iter().any(|b| b == "4 Satır"));
+    assert!(prev_csv.summary_badges.iter().any(|b| b == "4 Sütun"));
+    assert_eq!(prev_csv.excerpt_lines.len(), 4);
+
+    // Önizleme çıktılarında yasaklı marka ibaresi olmamalı
+    for info in [&prev_xlsx, &prev_docx, &prev_odt, &prev_pdf, &prev_csv] {
+        let all_txt = format!(
+            "{} {} {} {}",
+            info.file_name,
+            info.modified_label,
+            info.summary_badges.join(" "),
+            info.excerpt_lines.join(" ")
+        )
+        .to_lowercase();
+        for f in forbidden {
+            assert!(
+                !all_txt.contains(f),
+                "Önizleme metninde yasaklı ibare '{}': {}",
+                f,
+                all_txt
+            );
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 2. Sistem Sağlığı, Ayak İzi & Geçici Önbellek Tarama/Temizleme
+    // ---------------------------------------------------------------------
+    let cache_dir = tmp.path().join("cache");
+    let nested_dir = cache_dir.join("sub");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    std::fs::write(cache_dir.join("setup_part.tmp"), vec![0u8; 4096]).unwrap();
+    std::fs::write(nested_dir.join("thumb.bin"), vec![1u8; 2048]).unwrap();
+    let temp_single = tmp.path().join("AnvilForge-dl-test.exe");
+    std::fs::write(&temp_single, vec![2u8; 1024]).unwrap();
+
+    let scan_targets = vec![cache_dir.clone(), temp_single.clone()];
+    let before = scan_cleanable_cache_in(&scan_targets);
+    assert_eq!(before.file_count, 3);
+    assert_eq!(before.total_bytes, 4096 + 2048 + 1024);
+
+    let cleaned = clean_cache_in(&scan_targets);
+    assert_eq!(cleaned.removed_files, 3);
+    assert_eq!(cleaned.freed_bytes, 4096 + 2048 + 1024);
+    assert_eq!(cleaned.failed_entries, 0);
+
+    let after = scan_cleanable_cache_in(&scan_targets);
+    assert_eq!(after.file_count, 0);
+    assert_eq!(after.total_bytes, 0);
+    assert!(!temp_single.exists());
+    assert!(cache_dir.is_dir(), "Kök önbellek klasörü korunmalı");
+
+    // 4 Anvil uygulaması ayak izi & kayıt durumu
+    let fake_forge = tmp.path().join("AnvilForge.exe");
+    let fake_grid = tmp.path().join("AnvilGrid.exe");
+    let fake_write = tmp.path().join("AnvilWrite.exe");
+    std::fs::write(&fake_forge, vec![0u8; 5000]).unwrap();
+    std::fs::write(&fake_grid, vec![0u8; 9000]).unwrap();
+    std::fs::write(&fake_write, vec![0u8; 7000]).unwrap();
+
+    let mut mock_apps: Vec<crate::catalog::AppEntry> = AppId::ALL
+        .iter()
+        .copied()
+        .map(crate::catalog::AppEntry::new)
+        .collect();
+    mock_apps[0].installed = Some(InstalledInfo {
+        exe_path: fake_grid.clone(),
+        version: Some("8.9.0".into()),
+        is_custom_path: false,
+        uninstaller_path: None,
+    });
+    mock_apps[1].installed = Some(InstalledInfo {
+        exe_path: fake_write.clone(),
+        version: Some("3.9.0".into()),
+        is_custom_path: false,
+        uninstaller_path: None,
+    });
+    let footprints =
+        compute_app_footprints_with_forge(Some(&fake_forge), &mock_apps, |id| {
+            id == AppId::AnvilGrid
+        });
+    assert_eq!(footprints.len(), 4);
+    assert_eq!(footprints[0].name, "AnvilForge");
+    assert_eq!(footprints[0].binary_bytes, 5000);
+    assert_eq!(footprints[0].registered_default_app, None);
+    assert_eq!(footprints[1].name, "AnvilGrid");
+    assert_eq!(footprints[1].binary_bytes, 9000);
+    assert_eq!(footprints[1].registered_default_app, Some(true));
+    assert_eq!(footprints[2].name, "AnvilWrite");
+    assert_eq!(footprints[2].binary_bytes, 7000);
+    assert_eq!(footprints[2].registered_default_app, Some(false));
+    assert_eq!(footprints[3].name, "AnvilPress");
+    assert!(!footprints[3].installed);
+    assert_eq!(footprints[3].binary_bytes, 0);
+
+    // ---------------------------------------------------------------------
+    // 3. Windows ile Başlat (`startup_registry_entry`, sıfır kayıt defteri değişimi!)
+    // ---------------------------------------------------------------------
+    let reg_entry = startup_registry_entry(Path::new(r"C:\Program Files\AnvilForge\AnvilForge.exe"));
+    assert_eq!(reg_entry.subkey, AUTOSTART_RUN_SUBKEY);
+    assert_eq!(
+        reg_entry.subkey,
+        r"Software\Microsoft\Windows\CurrentVersion\Run"
+    );
+    assert_eq!(reg_entry.value_name, AUTOSTART_VALUE_NAME);
+    assert_eq!(reg_entry.value_name, "AnvilForge");
+    assert_eq!(
+        reg_entry.value_data,
+        "\"C:\\Program Files\\AnvilForge\\AnvilForge.exe\" --minimized"
+    );
+    let reg_low = format!("{} {} {}", reg_entry.subkey, reg_entry.value_name, reg_entry.value_data)
+        .to_lowercase();
+    for f in forbidden {
+        assert!(!reg_low.contains(f));
+    }
+
+    // ---------------------------------------------------------------------
+    // 4. Ctrl+1 / Ctrl+2 / Ctrl+3 Kısayolları & Komut Paleti İpuçları
+    // ---------------------------------------------------------------------
+    let ctx = egui::Context::default();
+    let mut app = AnvilForgeApp::new(&ctx);
+    app.system_health.footprints = footprints;
+    app.system_health.total_installed_bytes = 21_000;
+    app.system_health.cache_scan.file_count = 2;
+    app.system_health.cache_scan.total_bytes = 8192;
+
+    // Kısayol ipuçları palet girdilerinde görünmeli
+    let pal_entries = app.collect_palette_entries("");
+    assert!(pal_entries
+        .iter()
+        .any(|e| e.subtitle.contains("Ctrl+1") && e.title.contains("AnvilGrid")));
+    assert!(pal_entries
+        .iter()
+        .any(|e| e.subtitle.contains("Ctrl+2") && e.title.contains("AnvilWrite")));
+    assert!(pal_entries
+        .iter()
+        .any(|e| e.subtitle.contains("Ctrl+3") && e.title.contains("AnvilPress")));
+
+    // Kurulumları temizle ki test ortamında gerçek exe başlatılmasın; yalnızca hedef çağrısı doğrulansın
+    for e in &mut app.apps {
+        e.installed = None;
+    }
+
+    for (key, expected_app) in [
+        (Key::Num1, AppId::AnvilGrid),
+        (Key::Num2, AppId::AnvilWrite),
+        (Key::Num3, AppId::AnvilPress),
+    ] {
+        app.last_shortcut_launch_target = None;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                modifiers: Modifiers::CTRL,
+                events: vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                }],
+                ..Default::default()
+            },
+            |c| app.render_frame(c),
+        );
+        assert_eq!(
+            app.last_shortcut_launch_target,
+            Some(expected_app),
+            "Ctrl+{:?} kısayolu {:?} hedefini tetiklemeli!",
+            key,
+            expected_app
+        );
+    }
+
+    // Komut paleti açıkken Ctrl+1 tetiklenmemeli
+    app.last_shortcut_launch_target = None;
+    app.command_palette_open = true;
+    let _ = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            modifiers: Modifiers::CTRL,
+            events: vec![Event::Key {
+                key: Key::Num1,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::CTRL,
+            }],
+            ..Default::default()
+        },
+        |c| app.render_frame(c),
+    );
+    assert_eq!(app.last_shortcut_launch_target, None);
+    app.command_palette_open = false;
+
+    // ---------------------------------------------------------------------
+    // 5. Headless UI Render Testi: 640x500, 820x540 ve 1280x800 (Sıfır Çakışma!)
+    // ---------------------------------------------------------------------
+    app.recent_files = vec![
+        RecentFileEntry {
+            path: xlsx_path.clone(),
+            file_name: "Butce_2026.xlsx".into(),
+            folder_display: tmp.path().display().to_string(),
+            app: AppId::AnvilGrid,
+            pinned: true,
+            exists: true,
+            size_bytes: Some(prev_xlsx.size_bytes),
+            modified_secs: Some(1_700_000_000),
+        },
+        RecentFileEntry {
+            path: docx_path.clone(),
+            file_name: "Proje_Raporu.docx".into(),
+            folder_display: tmp.path().display().to_string(),
+            app: AppId::AnvilWrite,
+            pinned: false,
+            exists: true,
+            size_bytes: Some(prev_docx.size_bytes),
+            modified_secs: Some(1_699_999_000),
+        },
+        RecentFileEntry {
+            path: pdf_path.clone(),
+            file_name: "Katalog.pdf".into(),
+            folder_display: tmp.path().display().to_string(),
+            app: AppId::AnvilPress,
+            pinned: false,
+            exists: true,
+            size_bytes: Some(prev_pdf.size_bytes),
+            modified_secs: Some(1_699_998_000),
+        },
+    ];
+    app.select_file_for_preview(xlsx_path.clone());
+
+    for vp in [
+        Vec2::new(640.0, 500.0),
+        Vec2::new(820.0, 540.0),
+        Vec2::new(1280.0, 800.0),
+    ] {
+        // A) Son Dosyalar + Önizleme Çekmecesi / Satır-İçi Önizleme Kartı
+        app.active_workspace_folder = None;
+        app.active_tab = NavTab::Recent;
+        app.preview_drawer_open = true;
+        run_frame(&mut app, &ctx, vp, vec![]);
+        let pr = app
+            .last_preview_drawer_rect
+            .expect("Önizleme paneli/kartı çizilmeli!");
+        assert!(
+            pr.min.x >= 0.0 && pr.max.x <= vp.x + 2.0,
+            "Önizleme paneli {:?} görünümünde taştı: {:?}",
+            vp,
+            pr
+        );
+        if vp.x >= 980.0 {
+            // Geniş görünümde sağ çekmece satırlarla çakışmamalı!
+            assert!(pr.min.x >= vp.x - 320.0);
+            for row_r in &app.last_recent_row_rects {
+                assert!(
+                    !row_r.shrink(1.0).intersects(pr.shrink(1.0)),
+                    "Sağ önizleme çekmecesi dosya satırıyla çakıştı! row={:?} drawer={:?}",
+                    row_r,
+                    pr
+                );
+            }
+        } else {
+            // Dar görünümde satır-içi kart dosya satırlarının üstünde ve çakışmasız olmalı!
+            for row_r in &app.last_recent_row_rects {
+                assert!(
+                    !row_r.shrink(1.0).intersects(pr.shrink(1.0)),
+                    "Satır-içi önizleme kartı dosya satırıyla çakıştı! row={:?} card={:?}",
+                    row_r,
+                    pr
+                );
+            }
+        }
+        assert!(app.last_top_bar_bounds.0 <= app.last_top_bar_bounds.1 + 1.0);
+
+        // B) Ana Sayfa + Ctrl+1/2/3 Kart İpuçları (sıfır çakışma)
+        app.active_tab = NavTab::Home;
+        run_frame(&mut app, &ctx, vp, vec![]);
+        for (i, c1) in app.last_card_rects.iter().enumerate() {
+            assert!(c1.max.x <= vp.x + 2.0, "Ana Sayfa kartı taştı: {:?}", c1);
+            for c2 in app.last_card_rects.iter().skip(i + 1) {
+                assert!(!c1.shrink(1.0).intersects(c2.shrink(1.0)));
+            }
+        }
+
+        // C) Uygulamalar sekmesi + Ctrl+1/2/3 ipuçları
+        app.active_tab = NavTab::Apps;
+        run_frame(&mut app, &ctx, vp, vec![]);
+        for c in &app.last_card_rects {
+            assert!(c.max.x <= vp.x + 2.0, "Uygulamalar kartı taştı: {:?}", c);
+        }
+
+        // D) Ayarlar sekmesi + Sistem & Depolama kartı + Auto-Start toggle switch
+        app.active_tab = NavTab::Settings;
+        run_frame(&mut app, &ctx, vp, vec![]);
+        let hr = app
+            .last_system_health_card_rect
+            .expect("Ayarlar -> Sistem & Depolama kartı çizilmeli!");
+        assert!(
+            hr.max.x <= vp.x + 2.0,
+            "Sistem & Depolama kartı {:?} görünümünde taştı: {:?}",
+            vp,
+            hr
+        );
+        let dr = app
+            .last_default_apps_card_rect
+            .expect("Varsayılan Programlar kartı çizilmeli!");
+        assert!(
+            hr.min.y >= dr.max.y,
+            "Sistem & Depolama kartı Varsayılan Programlar kartının altında olmalı!"
+        );
+
+        // E) Komut Paleti (`Ctrl+K`) + Ctrl+1/2/3 ipuçları
+        app.command_palette_open = true;
+        run_frame(&mut app, &ctx, vp, vec![]);
+        let pal_r = app
+            .last_palette_rect
+            .expect("Komut paleti açıkken ölçülmeli!");
+        assert!(pal_r.min.x >= 0.0 && pal_r.max.x <= vp.x + 2.0);
+        app.command_palette_open = false;
     }
 }

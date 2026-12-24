@@ -263,8 +263,27 @@ mod imp {
     }
 
     pub fn set_windows_autostart(enable: bool) -> Result<(), String> {
-        let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
-        let val_name = to_wide("AnvilForge");
+        let exe_opt = if enable {
+            Some(
+                std::env::current_exe()
+                    .map_err(|e| format!("Çalıştırılabilir yol alınamadı: {}", e))?,
+            )
+        } else {
+            None
+        };
+        let entry_opt = exe_opt
+            .as_deref()
+            .map(crate::diagnostics::startup_registry_entry);
+        let subkey_str = entry_opt
+            .as_ref()
+            .map(|e| e.subkey.as_str())
+            .unwrap_or(crate::diagnostics::AUTOSTART_RUN_SUBKEY);
+        let val_name_str = entry_opt
+            .as_ref()
+            .map(|e| e.value_name.as_str())
+            .unwrap_or(crate::diagnostics::AUTOSTART_VALUE_NAME);
+        let subkey = to_wide(subkey_str);
+        let val_name = to_wide(val_name_str);
         unsafe {
             let mut hkey: Hkey = 0;
             let rc = RegOpenKeyExW(
@@ -277,11 +296,8 @@ mod imp {
             if rc != 0 {
                 return Err(format!("Başlangıç kayıt defteri açılamadı (kod: {}).", rc));
             }
-            let res = if enable {
-                let exe = std::env::current_exe()
-                    .map_err(|e| format!("Çalıştırılabilir yol alınamadı: {}", e))?;
-                let cmd = format!("\"{}\" --minimized", exe.display());
-                let wide_val = to_wide(&cmd);
+            let res = if let Some(entry) = entry_opt {
+                let wide_val = to_wide(&entry.value_data);
                 let byte_len = (wide_val.len() * std::mem::size_of::<u16>()) as u32;
                 let wrc = RegSetValueExW(
                     hkey,
@@ -311,8 +327,8 @@ mod imp {
     }
 
     pub fn is_windows_autostart_enabled() -> bool {
-        let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
-        let val_name = to_wide("AnvilForge");
+        let subkey = to_wide(crate::diagnostics::AUTOSTART_RUN_SUBKEY);
+        let val_name = to_wide(crate::diagnostics::AUTOSTART_VALUE_NAME);
         unsafe {
             let mut hkey: Hkey = 0;
             if RegOpenKeyExW(

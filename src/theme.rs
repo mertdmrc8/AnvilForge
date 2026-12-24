@@ -466,3 +466,110 @@ pub fn paint_badge(ui: &mut Ui, text: &str, bg: Color32, fg: Color32) -> Rect {
     );
     rect
 }
+
+/// İnce çerçeveli klavye kısayol tuş başlığı (`Ctrl+1`, `Ctrl+2`, `Ctrl+3`).
+pub fn paint_keycap(ui: &mut Ui, pal: &ForgePalette, text: &str) -> Rect {
+    let font = bold_font(9.8);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font.clone(), pal.text_muted);
+    let sz = Vec2::new(galley.size().x + 12.0, 19.0);
+    let (rect, _) = ui.allocate_exact_size(sz, Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(5), pal.sidebar_bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0_f32, pal.border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        font,
+        pal.text_muted,
+    );
+    rect
+}
+
+/// Modern Fluent geçiş anahtarı (toggle switch) — `CursorIcon::PointingHand` destekli.
+pub fn fluent_toggle_switch(
+    ui: &mut Ui,
+    pal: &ForgePalette,
+    value: &mut bool,
+    label: &str,
+) -> Response {
+    let mut toggled = false;
+    let resp = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let track_sz = Vec2::new(38.0, 20.0);
+            let (rect, mut sw_resp) = ui.allocate_exact_size(track_sz, Sense::click());
+            let lbl_resp = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(label)
+                        .font(regular_font(12.0))
+                        .color(pal.text_primary),
+                )
+                .sense(Sense::click())
+                .wrap(),
+            );
+            let hovered = sw_resp.hovered() || lbl_resp.hovered();
+            if hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if sw_resp.clicked() || lbl_resp.clicked() {
+                *value = !*value;
+                toggled = true;
+                sw_resp.mark_changed();
+            }
+
+            let track_bg = if *value {
+                if hovered {
+                    pal.accent_bright
+                } else {
+                    pal.accent
+                }
+            } else if hovered {
+                pal.btn_hover_bg
+            } else {
+                pal.input_bg
+            };
+            let track_border = if *value {
+                pal.accent
+            } else if hovered {
+                pal.accent_bright
+            } else {
+                pal.border
+            };
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(10), track_bg);
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(10),
+                Stroke::new(1.0_f32, track_border),
+                egui::StrokeKind::Inside,
+            );
+
+            let knob_x = if *value {
+                rect.max.x - 10.0
+            } else {
+                rect.min.x + 10.0
+            };
+            let knob_col = if *value {
+                Color32::WHITE
+            } else {
+                pal.text_muted
+            };
+            ui.painter()
+                .circle_filled(Pos2::new(knob_x, rect.center().y), 6.5, knob_col);
+            sw_resp
+        })
+        .inner;
+    let mut out = resp;
+    if toggled {
+        out.mark_changed();
+    }
+    out
+}

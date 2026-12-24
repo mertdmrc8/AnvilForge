@@ -23,6 +23,9 @@ pub enum Icon {
     Feedback,
     Backup,
     Bridge,
+    Preview,
+    Storage,
+    Trash,
 }
 
 fn fluent_glyph(icon: Icon) -> &'static str {
@@ -46,6 +49,9 @@ fn fluent_glyph(icon: Icon) -> &'static str {
         Icon::Feedback => "\u{ED15}",
         Icon::Backup => "\u{E7B8}",
         Icon::Bridge => "\u{E71B}",
+        Icon::Preview => "\u{E8A5}",
+        Icon::Storage => "\u{EDA2}",
+        Icon::Trash => "\u{E74D}",
     }
 }
 
@@ -207,6 +213,27 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.rect_stroke(left, CornerRadius::same(2), st, egui::StrokeKind::Inside);
             painter.rect_stroke(right, CornerRadius::same(2), st, egui::StrokeKind::Inside);
             painter.line_segment([p(-2.2, 0.0), p(2.2, 0.0)], st);
+        }
+        Icon::Preview => {
+            let doc = Rect::from_min_max(p(-4.6, -5.6), p(4.6, 5.6));
+            painter.rect_stroke(doc, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+            painter.line_segment([p(-2.4, -2.2), p(2.4, -2.2)], st);
+            painter.line_segment([p(-2.4, 0.4), p(2.4, 0.4)], st);
+            painter.line_segment([p(-2.4, 3.0), p(1.0, 3.0)], st);
+        }
+        Icon::Storage => {
+            let drv = Rect::from_min_max(p(-6.0, -3.2), p(6.0, 3.2));
+            painter.rect_stroke(drv, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            painter.line_segment([p(-3.8, 0.0), p(0.8, 0.0)], st);
+            painter.circle_filled(p(3.6, 0.0), (1.1 * u).max(1.0), color);
+        }
+        Icon::Trash => {
+            painter.line_segment([p(-5.2, -3.6), p(5.2, -3.6)], st);
+            painter.line_segment([p(-2.0, -5.4), p(2.0, -5.4)], st);
+            let bin = Rect::from_min_max(p(-4.0, -3.4), p(4.0, 5.4));
+            painter.rect_stroke(bin, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+            painter.line_segment([p(-1.4, -1.2), p(-1.4, 3.4)], st);
+            painter.line_segment([p(1.4, -1.2), p(1.4, 3.4)], st);
         }
     }
 }

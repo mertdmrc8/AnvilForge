@@ -97,6 +97,14 @@ impl AppId {
             Self::AnvilPress => "PDF",
         }
     }
+
+    pub fn shortcut_hint(self) -> &'static str {
+        match self {
+            Self::AnvilGrid => "Ctrl+1",
+            Self::AnvilWrite => "Ctrl+2",
+            Self::AnvilPress => "Ctrl+3",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -475,6 +483,26 @@ pub fn launch_app_with_template(exe_path: &Path, slug: &str) -> Result<(), Strin
     cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("Şablon başlatılamadı: {}", e))
+}
+
+/// Uygulamayı özel komut satırı argümanlarıyla başlatır (örn. `AnvilPress.exe --quick-convert <path>`).
+pub fn launch_app_with_args<S: AsRef<std::ffi::OsStr>>(
+    exe_path: &Path,
+    args: &[S],
+) -> Result<(), String> {
+    if !exe_path.is_file() {
+        return Err(format!("Uygulama bulunamadı: {}", exe_path.display()));
+    }
+    let mut cmd = Command::new(exe_path);
+    if let Some(dir) = exe_path.parent() {
+        cmd.current_dir(dir);
+    }
+    for a in args {
+        cmd.arg(a);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Uygulama başlatılamadı: {}", e))
 }
 
 /// Dosyayı Windows Gezgini'nde seçili olarak gösterir (boşluk/virgül güvenli ayrı argümanlarla).
