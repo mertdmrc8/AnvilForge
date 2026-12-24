@@ -19,6 +19,10 @@ pub enum Icon {
     Plus,
     Download,
     Check,
+    Bug,
+    Feedback,
+    Backup,
+    Bridge,
 }
 
 fn fluent_glyph(icon: Icon) -> &'static str {
@@ -38,6 +42,10 @@ fn fluent_glyph(icon: Icon) -> &'static str {
         Icon::Plus => "\u{E710}",
         Icon::Download => "\u{E896}",
         Icon::Check => "\u{E73E}",
+        Icon::Bug => "\u{EBE8}",
+        Icon::Feedback => "\u{ED15}",
+        Icon::Backup => "\u{E7B8}",
+        Icon::Bridge => "\u{E71B}",
     }
 }
 
@@ -164,6 +172,41 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Check => {
             painter.line_segment([p(-4.6, 0.4), p(-1.4, 3.8)], st);
             painter.line_segment([p(-1.4, 3.8), p(5.0, -3.6)], st);
+        }
+        Icon::Bug => {
+            let body = Rect::from_min_max(p(-3.2, -2.4), p(3.2, 4.6));
+            painter.rect_stroke(body, CornerRadius::same(3), st, egui::StrokeKind::Inside);
+            painter.circle_stroke(p(0.0, -3.8), 1.8 * u, st);
+            painter.line_segment([p(-1.2, -5.2), p(-2.8, -6.4)], st);
+            painter.line_segment([p(1.2, -5.2), p(2.8, -6.4)], st);
+            painter.line_segment([p(-3.2, -0.6), p(-5.6, -1.6)], st);
+            painter.line_segment([p(3.2, -0.6), p(5.6, -1.6)], st);
+            painter.line_segment([p(-3.2, 1.4), p(-5.8, 1.4)], st);
+            painter.line_segment([p(3.2, 1.4), p(5.8, 1.4)], st);
+            painter.line_segment([p(-3.2, 3.4), p(-5.4, 4.8)], st);
+            painter.line_segment([p(3.2, 3.4), p(5.4, 4.8)], st);
+            painter.line_segment([p(0.0, -2.0), p(0.0, 4.4)], st);
+        }
+        Icon::Feedback => {
+            let box_r = Rect::from_min_max(p(-5.8, -5.0), p(5.8, 2.4));
+            painter.rect_stroke(box_r, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            painter.line_segment([p(-2.4, 2.4), p(-4.4, 5.4)], st);
+            painter.line_segment([p(-4.4, 5.4), p(0.6, 2.4)], st);
+            painter.line_segment([p(-3.2, -2.2), p(3.2, -2.2)], st);
+            painter.line_segment([p(-3.2, 0.2), p(1.6, 0.2)], st);
+        }
+        Icon::Backup => {
+            let box_r = Rect::from_min_max(p(-5.4, -4.6), p(5.4, 4.8));
+            painter.rect_stroke(box_r, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            painter.line_segment([p(-5.4, -1.2), p(5.4, -1.2)], st);
+            painter.line_segment([p(-2.0, 1.6), p(2.0, 1.6)], st);
+        }
+        Icon::Bridge => {
+            let left = Rect::from_min_max(p(-6.2, -2.4), p(-0.4, 2.4));
+            let right = Rect::from_min_max(p(0.4, -2.4), p(6.2, 2.4));
+            painter.rect_stroke(left, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            painter.rect_stroke(right, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            painter.line_segment([p(-2.2, 0.0), p(2.2, 0.0)], st);
         }
     }
 }

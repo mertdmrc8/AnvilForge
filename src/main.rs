@@ -3,9 +3,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod bridge;
 mod catalog;
+mod default_apps;
+mod feedback;
 mod fonts;
 mod icons;
+mod profile_sync;
 mod recent;
 mod settings;
 mod theme;

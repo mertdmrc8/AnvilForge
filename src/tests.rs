@@ -4,10 +4,22 @@ use std::time::Instant;
 use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, Vec2};
 
 use crate::app::{truncate_ellipsis, AnvilForgeApp, NavTab, PaletteCategory};
+use crate::bridge::{parse_grid_bridge_json, read_grid_bridge_summary_from};
 use crate::catalog::{
     find_uninstaller_near, fold_turkish_search, fuzzy_match_score, is_newer_version,
     normalize_path_key, route_file_to_app, validate_external_url, AppId, InstalledInfo,
     QuickTemplate,
+};
+use crate::default_apps::{
+    default_app_registry_entries, default_extensions_for_app, prog_id_for_ext,
+};
+use crate::feedback::{
+    build_feedback_markdown, build_github_issue_url, detect_os_label, FeedbackCategory,
+    FeedbackDraft, FeedbackTargetApp,
+};
+use crate::profile_sync::{
+    export_profile_zip_from, import_profile_zip_into, validate_archive_entry_path, ProfileManifest,
+    ProfileRoots, PROFILE_FORMAT_VERSION,
 };
 use crate::recent::{
     collect_recent_files_from_sources, filter_recent_entries, remove_recent_from_sources,
@@ -828,4 +840,516 @@ fn test_v150_batch_update_pinned_folders_and_ctrl_k_palette() {
     assert!(app.unpin_folder(&ws_dir));
     assert!(!app.settings.is_folder_pinned(&ws_dir));
     assert!(app.active_workspace_folder.is_none());
+}
+
+#[test]
+fn test_v160_profile_backup_restore_bridge_and_feedback_modal() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // ---------------------------------------------------------------------
+    // 1. Profil Yedekleme & Senkronizasyon (.anvilprofile.zip) Round-Trip
+    // ---------------------------------------------------------------------
+    let src_local = tmp.path().join("src_local");
+    let src_roaming = tmp.path().join("src_roaming");
+
+    // 4 uygulama için gerçek ayar / sözlük / parçacık / damga dosyaları
+    std::fs::create_dir_all(src_local.join("AnvilForge")).unwrap();
+    std::fs::write(
+        src_local.join("AnvilForge").join("settings.json"),
+        r#"{"theme":"Midnight","default_font":"Georgia"}"#,
+    )
+    .unwrap();
+    // Ephemeral köprü dosyası yedeklemeye dahil EDİLMEMELİ
+    std::fs::write(
+        src_local.join("AnvilForge").join("bridge_last_table.json"),
+        r#"{"sheet_name":"Sayfa1"}"#,
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(src_local.join("AnvilGrid").join("cache")).unwrap();
+    std::fs::write(
+        src_local.join("AnvilGrid").join("settings.json"),
+        r#"{"theme":"Midnight","turkish_formulas":true}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        src_local.join("AnvilGrid").join("cache").join("transient.json"),
+        r#"{"skip_me":true}"#,
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(src_local.join("AnvilWrite").join("logs")).unwrap();
+    std::fs::create_dir_all(src_roaming.join("AnvilWrite").join("dictionaries")).unwrap();
+    std::fs::write(
+        src_local.join("AnvilWrite").join("settings.json"),
+        r#"{"theme":"Midnight","default_font":"Georgia"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        src_local.join("AnvilWrite").join("logs").join("run.log"),
+        "log-skip",
+    )
+    .unwrap();
+    std::fs::write(
+        src_roaming
+            .join("AnvilWrite")
+            .join("dictionaries")
+            .join("custom_tr.txt"),
+        "AnvilForge\nAnvilWrite\n",
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(src_local.join("AnvilPress").join("stamps")).unwrap();
+    std::fs::write(
+        src_local.join("AnvilPress").join("settings.json"),
+        r#"{"theme":"Midnight"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        src_local
+            .join("AnvilPress")
+            .join("stamps")
+            .join("onaylandi.svg"),
+        "<svg></svg>",
+    )
+    .unwrap();
+    std::fs::write(
+        src_local.join("AnvilPress").join("installer.exe"),
+        b"MZ-skip-binary",
+    )
+    .unwrap();
+
+    let src_roots = ProfileRoots::new(src_local.clone(), Some(src_roaming.clone()));
+    let zip_path = tmp.path().join("yedek.anvilprofile.zip");
+    let exp_rep = export_profile_zip_from(&zip_path, &src_roots).unwrap();
+    assert_eq!(exp_rep.archive_path, zip_path);
+    assert_eq!(exp_rep.apps_included.len(), 4);
+    assert_eq!(exp_rep.files_count, 6);
+    assert!(exp_rep.total_bytes > 0);
+
+    // manifest.json format_version=1, forge_version=1.6.0, 4 uygulama ve atlananlar doğrulanmalı
+    {
+        let f = std::fs::File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(f).unwrap();
+        let mut names = Vec::new();
+        for i in 0..archive.len() {
+            names.push(archive.by_index(i).unwrap().name().to_string());
+        }
+        assert!(names.iter().any(|n| n == "manifest.json"));
+        assert!(!names.iter().any(|n| n.contains("cache/")));
+        assert!(!names.iter().any(|n| n.contains("logs/")));
+        assert!(!names.iter().any(|n| n.ends_with(".exe")));
+        assert!(!names.iter().any(|n| n.contains("bridge_last_table.json")));
+
+        let mf_entry = archive.by_name("manifest.json").unwrap();
+        let manifest: ProfileManifest = serde_json::from_reader(mf_entry).unwrap();
+        assert_eq!(manifest.format_version, PROFILE_FORMAT_VERSION);
+        assert_eq!(manifest.forge_version, "1.6.0");
+        assert_eq!(manifest.apps.len(), 4);
+        assert_eq!(manifest.files.len(), 6);
+    }
+
+    // Temiz hedef köklere geri yükleme round-trip
+    let dst_local = tmp.path().join("dst_local");
+    let dst_roaming = tmp.path().join("dst_roaming");
+    let dst_roots = ProfileRoots::new(dst_local.clone(), Some(dst_roaming.clone()));
+    let imp_rep = import_profile_zip_into(&zip_path, &dst_roots).unwrap();
+    assert_eq!(imp_rep.apps_included.len(), 4);
+    assert_eq!(imp_rep.files_count, 6);
+    assert_eq!(
+        std::fs::read_to_string(dst_local.join("AnvilForge").join("settings.json")).unwrap(),
+        r#"{"theme":"Midnight","default_font":"Georgia"}"#
+    );
+    assert_eq!(
+        std::fs::read_to_string(dst_local.join("AnvilGrid").join("settings.json")).unwrap(),
+        r#"{"theme":"Midnight","turkish_formulas":true}"#
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            dst_roaming
+                .join("AnvilWrite")
+                .join("dictionaries")
+                .join("custom_tr.txt")
+        )
+        .unwrap(),
+        "AnvilForge\nAnvilWrite\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            dst_local
+                .join("AnvilPress")
+                .join("stamps")
+                .join("onaylandi.svg")
+        )
+        .unwrap(),
+        "<svg></svg>"
+    );
+
+    // Zip-Slip yol geçişi saldırıları KESİNLİKLE reddedilmeli ve hedefe hiçbir dosya yazmamalı!
+    for bad_path in [
+        "../evil.txt",
+        "AnvilForge/../../escape.json",
+        "/etc/passwd",
+        r"\Windows\System32\evil.dll",
+        r"C:\evil.txt",
+        "AnvilForge/foo:ads.txt",
+        "UnknownApp/settings.json",
+    ] {
+        assert!(
+            validate_archive_entry_path(bad_path).is_err(),
+            "Güvensiz yol reddedilmeliydi: {}",
+            bad_path
+        );
+    }
+
+    for (idx, bad_entry) in [
+        "../evil.txt",
+        "AnvilForge/../../evil.json",
+        "/abs/evil.json",
+        "C:/Windows/evil.json",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bad_zip = tmp.path().join(format!("malicious_{}.zip", idx));
+        {
+            let f = std::fs::File::create(&bad_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("AnvilForge/settings.json", opts).unwrap();
+            zw.write_all(br#"{"theme":"Dark"}"#).unwrap();
+            zw.start_file(*bad_entry, opts).unwrap();
+            zw.write_all(b"pwned").unwrap();
+            zw.finish().unwrap();
+        }
+        let guard_local = tmp.path().join(format!("guard_local_{}", idx));
+        let guard_roots = ProfileRoots::new(guard_local.clone(), None);
+        assert!(
+            import_profile_zip_into(&bad_zip, &guard_roots).is_err(),
+            "Kötü niyetli ZIP reddedilmeliydi: {}",
+            bad_entry
+        );
+        assert!(
+            !guard_local.join("AnvilForge").join("settings.json").exists(),
+            "Çift aşamalı doğrulama kötü niyetli arşivde tek dosya bile yazmamalı!"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // 2. Ekosistem Canlı Köprü Kartı (bridge_last_table.json)
+    // ---------------------------------------------------------------------
+    let fake_xlsx = tmp.path().join("Satis_2026.xlsx");
+    std::fs::write(&fake_xlsx, b"xlsx-dummy").unwrap();
+    let bridge_json_path = tmp.path().join("bridge_last_table.json");
+    std::fs::write(
+        &bridge_json_path,
+        serde_json::json!({
+            "source_path": fake_xlsx.to_string_lossy().to_string(),
+            "sheet_name": "Sayfa1",
+            "range_a1": "A1:D10",
+            "rows": [
+                ["Ürün", "Adet", "Fiyat", "Toplam"],
+                ["Çelik", 12, 450, 5400],
+                ["Bakır", 8, 320, 2560]
+            ],
+            "updated_at": "2026-12-24T08:30:00Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let summary = read_grid_bridge_summary_from(&bridge_json_path)
+        .expect("Geçerli bridge_last_table.json ayrıştırılmalı!");
+    assert_eq!(summary.source_file_name, "Satis_2026.xlsx");
+    assert_eq!(summary.qualified_range(), "Sayfa1!A1:D10");
+    assert_eq!(summary.row_count, 3);
+    assert_eq!(summary.col_count, 4);
+    assert_eq!(summary.dimensions_tr(), "3 × 4");
+    assert!(summary.source_exists());
+    assert!(parse_grid_bridge_json("{}").is_none());
+    assert!(parse_grid_bridge_json("bozuk").is_none());
+
+    // ---------------------------------------------------------------------
+    // 3. Merkezi Sorun Bildir / Geri Bildirim (Markdown + URL + UI + Yasaklı Marka Kontrolü)
+    // ---------------------------------------------------------------------
+    let ctx = egui::Context::default();
+    let mut app = AnvilForgeApp::new(&ctx);
+    app.grid_bridge = Some(summary);
+    app.profile_sync_status = Some(("Dışa aktarıldı · 4 uygulama · 6 dosya (2 KB)".into(), false));
+
+    let fake_exe = tmp.path().join("AnvilGrid.exe");
+    std::fs::write(&fake_exe, b"exe").unwrap();
+    if let Some(e) = app.app_entry_mut(AppId::AnvilGrid) {
+        e.installed = Some(InstalledInfo {
+            exe_path: fake_exe,
+            version: Some("8.9.0".to_string()),
+            is_custom_path: false,
+            uninstaller_path: None,
+        });
+    }
+
+    let diag = app.collect_system_diagnostics();
+    assert_eq!(diag.forge_version, "1.6.0");
+    assert_eq!(diag.grid_version, "v8.9.0");
+    assert_eq!(diag.gpu_multisampling, 0);
+
+    let forbidden = [
+        "anvil office suite",
+        "ms word",
+        "ms excel",
+        "ms office",
+        "tugbay",
+    ];
+
+    for &target in FeedbackTargetApp::ALL {
+        for &cat in FeedbackCategory::ALL {
+            let draft = FeedbackDraft {
+                open: true,
+                target_app: target,
+                category: cat,
+                title: "Türkçe karakterli test başlığı: Şğüöçİı".to_string(),
+                description: "1. Uygulamayı aç\n2. Profili yedekle".to_string(),
+                include_system_info: true,
+                inline_notice: None,
+            };
+            let md = build_feedback_markdown(&draft, Some(&diag));
+            assert!(md.contains(target.name()));
+            assert!(md.contains(cat.label_tr()));
+            assert!(md.contains("AnvilForge:** v1.6.0"));
+            assert!(md.contains("multisampling=0"));
+
+            let md_lower = md.to_lowercase();
+            for f in forbidden {
+                assert!(
+                    !md_lower.contains(f),
+                    "Geri bildirim raporunda yasaklı ibare '{}': {}",
+                    f,
+                    md
+                );
+            }
+
+            let url = build_github_issue_url(&draft, Some(&diag));
+            let expected_prefix = format!(
+                "https://github.com/mertdmrc8/{}/issues/new?",
+                target.github_repo()
+            );
+            assert!(
+                url.starts_with(&expected_prefix),
+                "GitHub issue URL yanlış depoya yönlendi: {} (beklenen: {})",
+                url,
+                expected_prefix
+            );
+            assert!(
+                validate_external_url(&url).is_ok(),
+                "Oluşturulan GitHub URL güvenlik doğrulamasından geçmeli: {}",
+                url
+            );
+        }
+    }
+
+    // include_system_info=false iken sistem bilgileri eklenmemeli
+    let draft_no_sys = FeedbackDraft {
+        include_system_info: false,
+        title: "Minimal bildirim".to_string(),
+        ..Default::default()
+    };
+    let md_no_sys = build_feedback_markdown(&draft_no_sys, Some(&diag));
+    assert!(!md_no_sys.contains("multisampling=0"));
+
+    let os_lower = detect_os_label().to_lowercase();
+    for f in forbidden {
+        assert!(!os_lower.contains(f), "OS etiketinde yasaklı ibare '{}'", f);
+    }
+
+    // ---------------------------------------------------------------------
+    // 4. Dar (820x540) ve Geniş (1280x800) UI Duman & Sıfır Çakışma Testi
+    // ---------------------------------------------------------------------
+    for vp in [Vec2::new(820.0, 540.0), Vec2::new(1280.0, 800.0)] {
+        // Ana Sayfa: Köprü kartı + sıfır kart çakışması + sol menü Sorun Bildir
+        app.active_tab = NavTab::Home;
+        app.active_workspace_folder = None;
+        app.feedback_draft.open = false;
+        run_frame(&mut app, &ctx, vp, vec![]);
+        let br = app
+            .last_bridge_card_rect
+            .expect("Ana Sayfa Ekosistem Köprüsü kartı çizilmeli!");
+        assert!(br.max.x <= vp.x + 2.0, "Köprü kartı taştı: {:?}", br);
+        assert!(app.last_sidebar_feedback_rect.is_some());
+        assert!(app.last_top_bar_bounds.0 <= app.last_top_bar_bounds.1 + 1.0);
+        for (i, c1) in app.last_card_rects.iter().enumerate() {
+            for c2 in app.last_card_rects.iter().skip(i + 1) {
+                assert!(!c1.shrink(1.0).intersects(c2.shrink(1.0)));
+            }
+        }
+
+        // Uygulamalar sekmesi: Köprü kartı + kartlar çakışmasız
+        app.active_tab = NavTab::Apps;
+        run_frame(&mut app, &ctx, vp, vec![]);
+        let br_apps = app
+            .last_bridge_card_rect
+            .expect("Uygulamalar sekmesi Ekosistem Köprüsü kartı çizilmeli!");
+        assert!(br_apps.max.x <= vp.x + 2.0);
+        assert!(app.last_top_bar_bounds.0 <= app.last_top_bar_bounds.1 + 1.0);
+
+        // Ayarlar sekmesi: Profil Yedekleme & Senkronizasyon + Varsayılan Programlar kartları
+        app.active_tab = NavTab::Settings;
+        run_frame(&mut app, &ctx, vp, vec![]);
+        let pr = app
+            .last_profile_card_rect
+            .expect("Ayarlar Profil Yedekleme kartı çizilmeli!");
+        assert!(pr.max.x <= vp.x + 2.0, "Profil kartı taştı: {:?}", pr);
+        let dr = app
+            .last_default_apps_card_rect
+            .expect("Ayarlar Varsayılan Programlar kartı çizilmeli!");
+        assert!(dr.max.x <= vp.x + 2.0, "Varsayılan Programlar kartı taştı: {:?}", dr);
+        assert!(dr.min.y >= pr.max.y, "Varsayılan Programlar kartı Profil kartının altında olmalı!");
+        assert!(app.last_top_bar_bounds.0 <= app.last_top_bar_bounds.1 + 1.0);
+
+        // Merkezi Sorun Bildir modalı: sıfır taşma + Esc ile kapanma
+        app.open_feedback_modal(FeedbackTargetApp::AnvilWrite);
+        run_frame(&mut app, &ctx, vp, vec![]);
+        let mr = app
+            .last_feedback_modal_rect
+            .expect("FeedbackModal açıkken last_feedback_modal_rect ölçülmeli!");
+        assert!(
+            mr.min.x >= 0.0 && mr.max.x <= vp.x + 2.0,
+            "FeedbackModal yatayda taştı: {:?} vs {:?}",
+            mr,
+            vp
+        );
+        assert!(
+            mr.min.y >= 0.0 && mr.max.y <= vp.y + 2.0,
+            "FeedbackModal dikeyde taştı: {:?} vs {:?}",
+            mr,
+            vp
+        );
+
+        run_frame(
+            &mut app,
+            &ctx,
+            vp,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!app.feedback_draft.open, "Esc FeedbackModal'ı kapatmalı!");
+    }
+
+    // Dar 640px simge rayında da Sorun Bildir düğmesi görünmeli ve üst bar çakışmamalı
+    app.active_tab = NavTab::Home;
+    run_frame(&mut app, &ctx, Vec2::new(640.0, 500.0), vec![]);
+    assert_eq!(app.last_sidebar_width, 56.0);
+    assert!(app.last_sidebar_feedback_rect.is_some());
+    assert!(app.last_top_bar_bounds.0 <= app.last_top_bar_bounds.1 + 1.0);
+}
+
+#[test]
+fn test_v160_default_app_registry_entries_all_three_apps_no_host_mutation() {
+    let forbidden = [
+        "anvil office suite",
+        "ms word",
+        "ms excel",
+        "ms office",
+        "tugbay",
+    ];
+
+    let expected_exts: &[(AppId, &[&str])] = &[
+        (
+            AppId::AnvilGrid,
+            &[".xlsx", ".xlsm", ".xls", ".xlsb", ".ods", ".csv", ".tsv"],
+        ),
+        (
+            AppId::AnvilWrite,
+            &[".docx", ".odt", ".rtf", ".md", ".txt"],
+        ),
+        (AppId::AnvilPress, &[".pdf"]),
+    ];
+
+    for &(app_id, exts) in expected_exts {
+        assert_eq!(default_extensions_for_app(app_id), exts);
+
+        let fake_exe = PathBuf::from(format!(
+            r"C:\Program Files\{}\{}",
+            app_id.name(),
+            app_id.exe_name()
+        ));
+        let entries = default_app_registry_entries(app_id, &fake_exe);
+
+        let expected_cmd = format!("\"{}\" \"%1\"", fake_exe.display());
+        let expected_icon = format!("\"{}\",0", fake_exe.display());
+        let cap_key = format!(r"Software\{}\Capabilities", app_id.name());
+
+        // RegisteredApplications & Capabilities doğrulanmalı
+        assert!(entries.iter().any(|e| {
+            e.subkey == r"Software\RegisteredApplications"
+                && e.value_name == app_id.name()
+                && e.value_data == cap_key
+        }));
+        assert!(entries.iter().any(|e| {
+            e.subkey == cap_key && e.value_name == "ApplicationName" && e.value_data == app_id.name()
+        }));
+        assert!(entries.iter().any(|e| {
+            e.subkey
+                == format!(
+                    r"Software\Classes\Applications\{}\shell\open\command",
+                    app_id.exe_name()
+                )
+                && e.value_name.is_empty()
+                && e.value_data == expected_cmd
+        }));
+
+        // UserChoice asla değiştirilmemeli!
+        assert!(
+            entries
+                .iter()
+                .all(|e| !e.subkey.to_ascii_lowercase().contains("userchoice")),
+            "UserChoice anahtarına asla dokunulmamalı!"
+        );
+
+        // Her uzantı için ProgId, DefaultIcon, open command, OpenWithProgids ve FileAssociations kontrolü
+        for &ext in exts {
+            let prog_id = prog_id_for_ext(app_id, ext);
+            assert!(entries.iter().any(|e| {
+                e.subkey == format!(r"Software\Classes\{}", prog_id) && e.value_name.is_empty()
+            }));
+            assert!(entries.iter().any(|e| {
+                e.subkey == format!(r"Software\Classes\{}\DefaultIcon", prog_id)
+                    && e.value_data == expected_icon
+            }));
+            assert!(entries.iter().any(|e| {
+                e.subkey == format!(r"Software\Classes\{}\shell\open\command", prog_id)
+                    && e.value_data == expected_cmd
+            }));
+            assert!(entries.iter().any(|e| {
+                e.subkey == format!(r"Software\Classes\{}\OpenWithProgids", ext)
+                    && e.value_name == prog_id
+            }));
+            assert!(entries.iter().any(|e| {
+                e.subkey == format!(r"{}\FileAssociations", cap_key)
+                    && e.value_name == ext
+                    && e.value_data == prog_id
+            }));
+        }
+
+        // Yasaklı marka dizesi kontrolü
+        for entry in &entries {
+            let low = format!("{} {} {}", entry.subkey, entry.value_name, entry.value_data)
+                .to_lowercase();
+            for f in forbidden {
+                assert!(
+                    !low.contains(f),
+                    "Kayıt defteri girdisinde yasaklı ibare '{}': {:?}",
+                    f,
+                    entry
+                );
+            }
+        }
+    }
 }
