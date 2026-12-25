@@ -5,6 +5,8 @@
 //! çalışıp çalışmadığını (konsol penceresi açmadan, ~0ms Win32 snapshot ile) denetler,
 //! ilk 3×3 hücre önizlemesini çıkarır ve tek tıkla temizlenmesine olanak tanır.
 
+#![allow(dead_code)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};

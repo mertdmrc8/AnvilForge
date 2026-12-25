@@ -1190,15 +1190,15 @@ fn test_v160_profile_backup_restore_bridge_and_feedback_modal() {
     // 4. Dar (820x540) ve Geniş (1280x800) UI Duman & Sıfır Çakışma Testi
     // ---------------------------------------------------------------------
     for vp in [Vec2::new(820.0, 540.0), Vec2::new(1280.0, 800.0)] {
-        // Ana Sayfa: Köprü kartı + sıfır kart çakışması + sol menü Sorun Bildir
+        // Ana Sayfa: Ekosistem Köprüsü kaldırıldı + sıfır kart çakışması + sol menü Sorun Bildir
         app.active_tab = NavTab::Home;
         app.active_workspace_folder = None;
         app.feedback_draft.open = false;
         run_frame(&mut app, &ctx, vp, vec![]);
-        let br = app
-            .last_bridge_card_rect
-            .expect("Ana Sayfa Ekosistem Köprüsü kartı çizilmeli!");
-        assert!(br.max.x <= vp.x + 2.0, "Köprü kartı taştı: {:?}", br);
+        assert!(
+            app.last_bridge_card_rect.is_none(),
+            "Ana Sayfa Ekosistem Köprüsü kartı kaldırılmış olmalı!"
+        );
         assert!(app.last_sidebar_feedback_rect.is_some());
         assert!(app.last_top_bar_bounds.0 <= app.last_top_bar_bounds.1 + 1.0);
         for (i, c1) in app.last_card_rects.iter().enumerate() {
@@ -1207,13 +1207,13 @@ fn test_v160_profile_backup_restore_bridge_and_feedback_modal() {
             }
         }
 
-        // Uygulamalar sekmesi: Köprü kartı + kartlar çakışmasız
+        // Uygulamalar sekmesi: Ekosistem Köprüsü kaldırıldı + kartlar çakışmasız
         app.active_tab = NavTab::Apps;
         run_frame(&mut app, &ctx, vp, vec![]);
-        let br_apps = app
-            .last_bridge_card_rect
-            .expect("Uygulamalar sekmesi Ekosistem Köprüsü kartı çizilmeli!");
-        assert!(br_apps.max.x <= vp.x + 2.0);
+        assert!(
+            app.last_bridge_card_rect.is_none(),
+            "Uygulamalar sekmesi Ekosistem Köprüsü kartı kaldırılmış olmalı!"
+        );
         assert!(app.last_top_bar_bounds.0 <= app.last_top_bar_bounds.1 + 1.0);
 
         // Ayarlar sekmesi: Profil Yedekleme & Senkronizasyon + Varsayılan Programlar kartları
@@ -1838,7 +1838,7 @@ fn test_v170_file_preview_diagnostics_cache_clean_and_autostart() {
 
 #[test]
 fn test_v180_bridge_live_vs_previous_session_preview_and_clear() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.0");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.1");
 
     let forbidden = [
         "anvil office suite",
@@ -1972,14 +1972,14 @@ fn test_v180_bridge_live_vs_previous_session_preview_and_clear() {
     assert!(read_grid_bridge_summary_from(&bridge_file).is_none());
 
     // ---------------------------------------------------------------------
-    // 3. Headless UI: Canlı Oturum & Önceki Oturum Anlık Görüntüsü (640x500, 820x540, 1280x800)
+    // 3. Headless UI: v1.9.1 sonrası Ekosistem Köprüsü kartı artık çizilmez (640x500, 820x540, 1280x800)
     // ---------------------------------------------------------------------
     let ctx = egui::Context::default();
     let mut app = AnvilForgeApp::new(&ctx);
 
-    for (anvilgrid_running, expected_badge, bridge_data) in [
-        (true, "Canlı Oturum", summary.clone()),
-        (false, "Önceki Oturum Anlık Görüntüsü", unnamed.clone()),
+    for (anvilgrid_running, bridge_data) in [
+        (true, summary.clone()),
+        (false, unnamed.clone()),
     ] {
         app.anvilgrid_running = anvilgrid_running;
         app.grid_bridge = Some(bridge_data);
@@ -1996,74 +1996,25 @@ fn test_v180_bridge_live_vs_previous_session_preview_and_clear() {
                     app.active_workspace_folder = None;
                     run_frame(&mut app, &ctx, vp, vec![]);
 
-                    let card_r = app
-                        .last_bridge_card_rect
-                        .expect("Ekosistem Köprüsü kartı çizilmeli!");
                     assert!(
-                        card_r.min.x >= 0.0 && card_r.max.x <= vp.x + 2.0,
-                        "Köprü kartı {:?} {:?} {:?} görünümünde taştı: {:?}",
-                        vp,
-                        tm,
-                        tab,
-                        card_r
+                        app.last_bridge_card_rect.is_none(),
+                        "Ekosistem Köprüsü kartı arayüzden kaldırıldığı için çizilmemeli!"
                     );
-
-                    let prev_r = app
-                        .last_bridge_preview_rect
-                        .expect("3×3 değer önizleme şeridi çizilmeli!");
-                    assert!(
-                        prev_r.min.x >= card_r.min.x - 1.0 && prev_r.max.x <= card_r.max.x + 1.0,
-                        "Önizleme şeridi köprü kartının dışına taştı: prev={:?} card={:?}",
-                        prev_r,
-                        card_r
-                    );
-                    assert!(
-                        prev_r.min.y >= card_r.min.y - 1.0 && prev_r.max.y <= card_r.max.y + 1.0,
-                        "Önizleme şeridi dikeyde taştı: prev={:?} card={:?}",
-                        prev_r,
-                        card_r
-                    );
-
-                    let clear_r = app
-                        .last_bridge_clear_btn_rect
-                        .expect("Köprüyü Temizle düğmesi çizilmeli!");
-                    assert!(
-                        clear_r.max.x <= card_r.max.x + 1.0 && clear_r.max.x <= vp.x + 2.0,
-                        "Köprüyü Temizle düğmesi taştı: clear={:?} card={:?}",
-                        clear_r,
-                        card_r
-                    );
-                    assert!(
-                        !clear_r.shrink(1.0).intersects(prev_r.shrink(1.0)),
-                        "Köprüyü Temizle düğmesi önizleme şeridiyle çakıştı!"
-                    );
-
-                    assert_eq!(
-                        app.last_bridge_status_badge_text.as_deref(),
-                        Some(expected_badge)
-                    );
+                    assert!(app.last_bridge_preview_rect.is_none());
+                    assert!(app.last_bridge_clear_btn_rect.is_none());
+                    assert!(app.last_bridge_status_badge_text.is_none());
                     assert!(app.last_top_bar_bounds.0 <= app.last_top_bar_bounds.1 + 1.0);
-                    for c in &app.last_card_rects {
-                        assert!(
-                            !c.shrink(1.0).intersects(card_r.shrink(1.0)),
-                            "Köprü kartı uygulama kartıyla çakıştı! vp={:?} tab={:?} card={:?} app={:?}",
-                            vp,
-                            tab,
-                            card_r,
-                            c
-                        );
-                    }
                 }
             }
         }
     }
 
-    // UI üzerinden temizleme eylemi `grid_bridge` durumunu sıfırlamalı ve rozeti kaldırmalı
+    // clear_ecosystem_bridge yardımcı yöntemi `grid_bridge` durumunu temizlemeli
     app.clear_ecosystem_bridge();
     assert!(app.grid_bridge.is_none());
     app.active_tab = NavTab::Home;
     run_frame(&mut app, &ctx, Vec2::new(820.0, 540.0), vec![]);
-    assert!(app.last_bridge_card_rect.is_some());
+    assert!(app.last_bridge_card_rect.is_none());
     assert!(app.last_bridge_preview_rect.is_none());
     assert!(app.last_bridge_clear_btn_rect.is_none());
     assert!(app.last_bridge_status_badge_text.is_none());
@@ -2075,7 +2026,7 @@ fn test_v182_round5_security_utf8_pdf_cache_and_shortcuts() {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.0");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.1");
 
     let tmp = tempfile::tempdir().unwrap();
 
@@ -2511,7 +2462,7 @@ fn test_v182_round5_security_utf8_pdf_cache_and_shortcuts() {
 
 #[test]
 fn test_v183_round6_path_key_atomic_corrupt_bak_and_encoded_url_cap() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.0");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.1");
 
     // ---------------------------------------------------------------------
     // 1. P1 #3: Windows NTFS değişmez `normalize_path_key`
@@ -2667,7 +2618,7 @@ fn test_v184_round7_transactional_restore_updater_security_and_previews() {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.0");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.1");
     let tmp = tempfile::tempdir().unwrap();
 
     // ---------------------------------------------------------------------
@@ -3162,7 +3113,7 @@ fn test_v184_round7_transactional_restore_updater_security_and_previews() {
 fn test_v190_obsidian_bento_dark_and_light_palette_icons_and_headless_ui() {
     use egui::Color32;
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.0");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.1");
 
     // 1. Exact Obsidian Bento (Dark) palette tokens
     let dark = ForgePalette::for_mode(ThemeMode::Dark);

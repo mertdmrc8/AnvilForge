@@ -18,8 +18,7 @@ use egui::{
 };
 
 use crate::bridge::{
-    clear_grid_bridge, is_anvilgrid_running, read_grid_bridge_if_changed, BridgeFileStamp,
-    BridgeSessionState, GridBridgeSummary,
+    clear_grid_bridge, BridgeFileStamp, BridgeSessionState, GridBridgeSummary,
 };
 use crate::catalog::{
     detect_installed_app, fuzzy_match_score, is_newer_version, launch_app, launch_app_with_args,
@@ -175,9 +174,13 @@ pub struct AnvilForgeApp {
     pub command_query: String,
     pub command_selected: usize,
 
+    #[allow(dead_code)]
     pub grid_bridge: Option<GridBridgeSummary>,
+    #[allow(dead_code)]
     pub anvilgrid_running: bool,
+    #[allow(dead_code)]
     bridge_file_stamp: Option<BridgeFileStamp>,
+    #[allow(dead_code)]
     last_bridge_poll: Instant,
     pub profile_sync_status: Option<(String, bool)>,
     pub default_apps_status: Option<(String, bool)>,
@@ -589,18 +592,15 @@ impl AnvilForgeApp {
         self.recent_files = collect_recent_files(&self.settings);
         self.refresh_pinned_folders_index();
         self.system_health = collect_system_health(&self.apps);
-        if !cfg!(test) {
-            self.bridge_file_stamp = None;
-            read_grid_bridge_if_changed(&mut self.bridge_file_stamp, &mut self.grid_bridge);
-            self.anvilgrid_running = is_anvilgrid_running();
-        }
         self.sync_tray_runtime_state();
     }
 
+    #[allow(dead_code)]
     pub fn bridge_session_state(&self) -> BridgeSessionState {
         BridgeSessionState::from_anvilgrid_running(self.anvilgrid_running)
     }
 
+    #[allow(dead_code)]
     pub fn clear_ecosystem_bridge(&mut self) {
         let result = if cfg!(test) {
             Ok(self.grid_bridge.is_some())
@@ -1719,11 +1719,6 @@ impl AnvilForgeApp {
         if self.last_ram_poll.elapsed().as_secs() >= 2 {
             self.ram_mb = read_rss_mb();
             self.last_ram_poll = Instant::now();
-        }
-        if !cfg!(test) && self.last_bridge_poll.elapsed().as_secs() >= 3 {
-            read_grid_bridge_if_changed(&mut self.bridge_file_stamp, &mut self.grid_bridge);
-            self.anvilgrid_running = is_anvilgrid_running();
-            self.last_bridge_poll = Instant::now();
         }
 
         // Güvenli Win32 `WM_DROPFILES` kuyruğu + testlerdeki `raw.dropped_files` (en fazla 5 dosya/bırakma)
@@ -2875,14 +2870,9 @@ impl AnvilForgeApp {
             }
         }
 
-        ui.add_space(4.0);
-
-        // 2a. Ekosistem Canlı Köprü Kartı (AnvilGrid ↔ AnvilWrite ↔ AnvilPress)
-        self.draw_ecosystem_bridge_card(ui, ctx, pal);
-
         ui.add_space(10.0);
 
-        // 2b. Görsel Önizlemeli Hızlı Şablonlar Galerisi (duyarlı 5 / 3 / 2 sütun!)
+        // 2. Görsel Önizlemeli Hızlı Şablonlar Galerisi (duyarlı 5 / 3 / 2 sütun!)
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new("Hızlı Şablonlar")
@@ -3346,8 +3336,6 @@ impl AnvilForgeApp {
             ui.add_space(10.0);
             self.draw_batch_update_strip(ui, ctx, pal);
         }
-        ui.add_space(10.0);
-        self.draw_ecosystem_bridge_card(ui, ctx, pal);
         ui.add_space(12.0);
 
         let snapshot: Vec<AppEntry> = self.apps.clone();
@@ -6362,6 +6350,7 @@ impl AnvilForgeApp {
         }
     }
 
+    #[allow(dead_code)]
     fn draw_ecosystem_bridge_card(
         &mut self,
         ui: &mut Ui,
