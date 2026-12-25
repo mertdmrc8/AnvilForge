@@ -23,7 +23,8 @@ use crate::bridge::{
 use crate::catalog::{
     detect_installed_app, fuzzy_match_score, is_newer_version, launch_app, launch_app_with_args,
     launch_app_with_template, normalize_path_key, open_external_url, open_folder,
-    reveal_in_explorer, route_file_to_app, AppEntry, AppId, QuickTemplate,
+    reveal_in_explorer, route_file_to_app, validate_custom_app_exe_path, AppEntry, AppId,
+    QuickTemplate,
 };
 use crate::default_apps::{
     default_extensions_for_app, open_windows_default_apps_settings, register_app_as_default,
@@ -1399,6 +1400,35 @@ impl AnvilForgeApp {
         download_and_install_async(target, url, self.bg_tx.clone(), ctx.clone());
     }
 
+    pub fn cancel_batch_update(&mut self) {
+        if self.batch_update.is_running() && self.batch_update.request_cancel() {
+            self.status_banner = Some((
+                "Toplu güncelleme iptal ediliyor — etkin indirmeler durdurulacak, kalan kurulumlar atlanacak."
+                    .to_string(),
+                false,
+            ));
+        }
+    }
+
+    pub fn retry_failed_batch_updates(&mut self, ctx: &egui::Context) {
+        if self.is_any_install_busy() {
+            self.status_banner = Some((
+                "Devam eden bir güncelleme veya kurulum işlemi var; bitmesini bekleyin.".to_string(),
+                true,
+            ));
+            return;
+        }
+        let targets = self.batch_update.failed_or_cancelled_targets();
+        if targets.is_empty() {
+            self.status_banner = Some((
+                "Yeniden denenecek başarısız veya iptal edilmiş güncelleme yok.".to_string(),
+                false,
+            ));
+            return;
+        }
+        self.start_batch_for_targets(ctx, targets);
+    }
+
     pub fn update_all_available(&mut self, ctx: &egui::Context) {
         if self.is_any_install_busy() {
             self.status_banner = Some((
@@ -1426,7 +1456,10 @@ impl AnvilForgeApp {
             self.status_banner = Some(("Güncellenecek uygulama bulunamadı.".to_string(), false));
             return;
         }
+        self.start_batch_for_targets(ctx, all_targets);
+    }
 
+    fn start_batch_for_targets(&mut self, ctx: &egui::Context, all_targets: Vec<UpdateTarget>) {
         self.batch_update.start(all_targets.iter().copied());
         let mut download_jobs: Vec<(UpdateTarget, String)> = Vec::new();
         for target in all_targets {
@@ -1468,6 +1501,7 @@ impl AnvilForgeApp {
         if download_jobs.is_empty() {
             self.batch_update.active = false;
             self.batch_update.finished = true;
+            self.batch_update.cancel_flag = None;
             self.status_banner = Some((
                 "Otomatik indirilebilir kurulum paketi bulunamadı.".to_string(),
                 true,
@@ -1487,7 +1521,12 @@ impl AnvilForgeApp {
             if self.settings.auto_backup_before_update {
                 self.create_auto_restore_point_now("preupdate", true);
             }
-            start_batch_parallel_update(download_jobs, self.bg_tx.clone(), ctx.clone());
+            let cancel_flag = self
+                .batch_update
+                .cancel_flag
+                .clone()
+                .unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            start_batch_parallel_update(download_jobs, cancel_flag, self.bg_tx.clone(), ctx.clone());
         }
     }
 
@@ -1625,6 +1664,7 @@ impl AnvilForgeApp {
                 } => {
                     self.batch_update.active = false;
                     self.batch_update.finished = true;
+                    self.batch_update.cancel_flag = None;
                     self.forge_busy = None;
                     for entry in &mut self.apps {
                         entry.busy_status = None;
@@ -1636,11 +1676,27 @@ impl AnvilForgeApp {
                         .iter()
                         .filter(|i| matches!(i.state, BatchItemState::Error(_)))
                         .count();
+                    let cancelled_count = self
+                        .batch_update
+                        .items
+                        .iter()
+                        .filter(|i| matches!(i.state, BatchItemState::Cancelled))
+                        .count();
                     let total_errors = item_error_count.max(error_count);
-                    let msg = if total_errors == 0 {
+                    let msg = if total_errors == 0 && cancelled_count == 0 {
                         format!(
                             "Toplu güncelleme tamamlandı: {} uygulama başarıyla güncellendi.",
                             updated_count
+                        )
+                    } else if cancelled_count > 0 && total_errors == 0 {
+                        format!(
+                            "Toplu güncelleme iptal edildi: {} güncellendi, {} iptal edildi.",
+                            updated_count, cancelled_count
+                        )
+                    } else if cancelled_count > 0 {
+                        format!(
+                            "Toplu güncelleme sonlandı: {} güncellendi, {} hata, {} iptal edildi.",
+                            updated_count, total_errors, cancelled_count
                         )
                     } else {
                         format!(
@@ -3761,9 +3817,20 @@ impl AnvilForgeApp {
                                     .add_filter("Uygulama (*.exe)", &["exe"])
                                     .pick_file()
                                 {
-                                    self.settings.custom_app_paths.insert(entry.id, p);
-                                    self.settings.save();
-                                    self.refresh_local_state();
+                                    match validate_custom_app_exe_path(entry.id, &p) {
+                                        Ok(valid) => {
+                                            self.settings.custom_app_paths.insert(entry.id, valid);
+                                            self.settings.save();
+                                            self.refresh_local_state();
+                                            self.status_banner = Some((
+                                                format!("{} özel yolu güncellendi.", entry.id.name()),
+                                                false,
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            self.status_banner = Some((e, true));
+                                        }
+                                    }
                                 }
                             }
                             if self.settings.custom_app_paths.contains_key(&entry.id)
@@ -5119,14 +5186,18 @@ impl AnvilForgeApp {
         let done_cnt = self.batch_update.completed_count();
         let total_cnt = self.batch_update.items.len();
         let finished = self.batch_update.finished;
+        let cancel_requested = self.batch_update.is_cancel_requested();
+        let has_retryable = finished && !self.batch_update.failed_or_cancelled_targets().is_empty();
         let items_snapshot = self.batch_update.items.clone();
         let mut dismiss_clicked = false;
+        let mut cancel_clicked = false;
+        let mut retry_clicked = false;
 
         let frame_resp = Frame::new()
             .fill(pal.card_bg)
             .stroke(Stroke::new(
                 1.2_f32,
-                if finished {
+                if finished && !has_retryable {
                     pal.grid_green_bright
                 } else {
                     pal.accent_bright
@@ -5143,8 +5214,12 @@ impl AnvilForgeApp {
                     paint_icon(
                         ui.painter(),
                         ic_r.shrink(2.0),
-                        if finished { Icon::Check } else { Icon::Download },
-                        if finished {
+                        if finished && !has_retryable {
+                            Icon::Check
+                        } else {
+                            Icon::Download
+                        },
+                        if finished && !has_retryable {
                             pal.grid_green_bright
                         } else {
                             pal.accent_bright
@@ -5152,6 +5227,8 @@ impl AnvilForgeApp {
                     );
                     let title = if finished {
                         format!("Toplu Güncelleme Tamamlandı ({}/{})", done_cnt, total_cnt)
+                    } else if cancel_requested {
+                        format!("Toplu Güncelleme İptal Ediliyor ({}/{})...", done_cnt, total_cnt)
                     } else {
                         format!(
                             "Toplu Güncelleme Sürüyor — {}/{} (%{} tamamlandı)",
@@ -5163,8 +5240,8 @@ impl AnvilForgeApp {
                             .font(bold_font(12.2))
                             .color(pal.text_primary),
                     );
-                    if finished {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if finished {
                             let (cr, cresp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
                             if cresp.hovered() {
                                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -5175,8 +5252,25 @@ impl AnvilForgeApp {
                             if cresp.on_hover_text("Özet şeridini kapat").clicked() {
                                 dismiss_clicked = true;
                             }
-                        });
-                    }
+                            if has_retryable
+                                && fluent_secondary_btn(ui, pal, "Hatalıları Yeniden Dene", 156.0)
+                                    .clicked()
+                            {
+                                retry_clicked = true;
+                            }
+                        } else {
+                            ui.add_enabled_ui(!cancel_requested, |ui| {
+                                let lbl = if cancel_requested {
+                                    "İptal ediliyor..."
+                                } else {
+                                    "İptal Et"
+                                };
+                                if fluent_secondary_btn(ui, pal, lbl, 78.0).clicked() {
+                                    cancel_clicked = true;
+                                }
+                            });
+                        }
+                    });
                 });
 
                 ui.add_space(6.0);
@@ -5189,7 +5283,7 @@ impl AnvilForgeApp {
                     ui.painter().rect_filled(
                         fill_r,
                         CornerRadius::same(3),
-                        if finished {
+                        if finished && !has_retryable {
                             pal.grid_green_bright
                         } else {
                             pal.accent
@@ -5202,9 +5296,9 @@ impl AnvilForgeApp {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
                     for item in &items_snapshot {
                         let (pill_bg, pill_fg, tooltip) = match &item.state {
-                            BatchItemState::Queued | BatchItemState::ReadyToInstall => {
-                                (pal.sidebar_bg, pal.text_muted, None)
-                            }
+                            BatchItemState::Queued
+                            | BatchItemState::ReadyToInstall
+                            | BatchItemState::Cancelled => (pal.sidebar_bg, pal.text_muted, None),
                             BatchItemState::Downloading { .. } => (
                                 if pal.dark {
                                     Color32::from_rgb(28, 44, 72)
@@ -5256,6 +5350,10 @@ impl AnvilForgeApp {
         self.last_batch_strip_rect = Some(frame_resp.response.rect);
         if dismiss_clicked {
             self.batch_update.clear();
+        } else if cancel_clicked {
+            self.cancel_batch_update();
+        } else if retry_clicked {
+            self.retry_failed_batch_updates(ctx);
         }
     }
 

@@ -9,13 +9,13 @@ use crate::bridge::{
     read_grid_bridge_summary_from, BridgeSessionState, UNNAMED_WORKBOOK_TR,
 };
 use crate::catalog::{
-    find_uninstaller_near, fold_turkish_search, fuzzy_match_score, is_newer_version,
-    normalize_path_key, route_file_to_app, validate_external_url, AppId, InstalledInfo,
-    QuickTemplate,
+    find_uninstaller_near, fold_turkish_ascii_search, fold_turkish_search, fuzzy_match_score,
+    is_newer_version, normalize_path_key, route_file_to_app, validate_custom_app_exe_path,
+    validate_external_url, AppId, InstalledInfo, QuickTemplate,
 };
 use crate::default_apps::{
     default_app_registry_entries, default_extensions_for_app, normalize_registry_exe_path,
-    prog_id_for_ext,
+    prog_id_for_ext, register_app_as_default,
 };
 use crate::diagnostics::{
     clean_cache_in, compute_app_footprints_with_forge, default_cleanable_targets,
@@ -28,7 +28,7 @@ use crate::feedback::{
 };
 use crate::preview::{
     decode_xml_entities, extract_pdf_pages_count, extract_pdf_title, inspect_file_preview,
-    strip_basic_rtf,
+    parse_image_dimensions_from_header, strip_basic_rtf,
 };
 use crate::profile_sync::{
     create_auto_restore_point_in, export_profile_zip_from, import_profile_zip_into,
@@ -42,17 +42,18 @@ use crate::project_pack::{
     PACK_XLSX_NAME,
 };
 use crate::recent::{
-    collect_recent_files_from_sources, filter_recent_entries, remove_recent_from_sources,
+    collect_recent_files_from_all, collect_recent_files_from_sources, filter_recent_entries,
+    filter_workspace_entries, remove_recent_from_all_sources, remove_recent_from_sources,
     scan_supported_files_in_folder, scan_supported_files_in_folder_with_caps, RecentFileEntry,
-    RecentFilter, MAX_PINNED_FOLDER_SCAN_FILES,
+    RecentFilter, WorkspaceFileEntry, MAX_PINNED_FOLDER_SCAN_FILES,
 };
 use crate::settings::{patch_theme_in_json_file, ForgeSettings};
 use crate::theme::{ForgePalette, ThemeMode};
 use crate::updater::{
     build_offline_release_notes, cleanup_stale_installers_in, parse_release_notes_markdown,
-    stream_verified_installer_to_file, validate_github_api_release_url,
-    validate_installer_download_url, validate_release_page_url, BatchItemState, ForgeBgEvent,
-    ReleaseNoteBlock, ReleaseNotesData, UpdateTarget,
+    stream_verified_installer_to_file, stream_verified_installer_to_file_cancellable,
+    validate_github_api_release_url, validate_installer_download_url, validate_release_page_url,
+    BatchItemState, ForgeBgEvent, ReleaseNoteBlock, ReleaseNotesData, UpdateTarget,
 };
 use crate::win_tray::{build_tray_pinned_menu_items, CMD_PINNED_BASE, MAX_TRAY_PINNED_FILES};
 
@@ -1846,7 +1847,7 @@ fn test_v170_file_preview_diagnostics_cache_clean_and_autostart() {
 
 #[test]
 fn test_v180_bridge_live_vs_previous_session_preview_and_clear() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.1");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.2");
 
     let forbidden = [
         "anvil office suite",
@@ -2034,7 +2035,7 @@ fn test_v182_round5_security_utf8_pdf_cache_and_shortcuts() {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.1");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.2");
 
     let tmp = tempfile::tempdir().unwrap();
 
@@ -2470,7 +2471,7 @@ fn test_v182_round5_security_utf8_pdf_cache_and_shortcuts() {
 
 #[test]
 fn test_v183_round6_path_key_atomic_corrupt_bak_and_encoded_url_cap() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.1");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.2");
 
     // ---------------------------------------------------------------------
     // 1. P1 #3: Windows NTFS değişmez `normalize_path_key`
@@ -2626,7 +2627,7 @@ fn test_v184_round7_transactional_restore_updater_security_and_previews() {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.1");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.2");
     let tmp = tempfile::tempdir().unwrap();
 
     // ---------------------------------------------------------------------
@@ -3121,7 +3122,7 @@ fn test_v184_round7_transactional_restore_updater_security_and_previews() {
 fn test_v190_obsidian_bento_dark_and_light_palette_icons_and_headless_ui() {
     use egui::Color32;
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.1");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.2");
 
     // 1. Exact Obsidian Bento (Dark) palette tokens
     let dark = ForgePalette::for_mode(ThemeMode::Dark);
@@ -3725,7 +3726,7 @@ fn test_v191_audit_url_traversal_junctions_install_queue_escape_and_previews() {
 
 #[test]
 fn test_v1100_all_five_features_project_pack_release_notes_backups_drop_pill_and_recents() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.1");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.2");
 
     let forbidden = [
         "anvil office suite",
@@ -4117,7 +4118,7 @@ fn test_v1100_all_five_features_project_pack_release_notes_backups_drop_pill_and
 fn test_v1101_round9_stability_audit_edge_cases() {
     use std::io::Read;
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.1");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.2");
     let tmp = tempfile::tempdir().unwrap();
 
     // ---------------------------------------------------------------------
@@ -4411,4 +4412,394 @@ fn test_v1101_round9_stability_audit_edge_cases() {
         vec!["theme:Dark".to_string()],
         "Silinmiş dosya ve klasör komut anahtarları temizlenmeli, geçerli komutlar korunmalı!"
     );
+}
+
+#[test]
+fn test_v1102_round10_deep_stability_and_polish() {
+    use std::sync::atomic::AtomicBool;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.2");
+    let tmp = tempfile::tempdir().unwrap();
+
+    // ---------------------------------------------------------------------
+    // 1. CRITICAL Cross-App Theme Sync Preservation (UTF-8 BOM + Pretty JSON
+    //    + sibling fields like saved_cell_styles, pinned_qat_actions, quick_wheel_*)
+    // ---------------------------------------------------------------------
+    let grid_cfg = tmp.path().join("anvilgrid_settings.json");
+    let write_cfg = tmp.path().join("anvilwrite_settings.json");
+    let press_cfg = tmp.path().join("anvilpress_settings.json");
+
+    let grid_bom_json = "\u{FEFF}{\n  \"theme\": \"Dark\",\n  \"default_font_name\": \"Calibri\",\n  \"saved_cell_styles\": [\n    { \"name\": \"Başlık KDV\", \"bold\": true, \"fill\": \"#1E293B\" }\n  ],\n  \"side_by_side_sync_scroll\": true\n}\n";
+    let write_bom_json = "\u{FEFF}{\n  \"theme\": \"Light\",\n  \"default_font\": \"Georgia\",\n  \"pinned_qat_actions\": [\"save\", \"undo\", \"redo\", \"pdf_export\"],\n  \"recent_files\": [\"C:\\\\Belgeler\\\\Şirket_Raporu.docx\"]\n}\n";
+    let press_bom_json = "\u{FEFF}{\n  \"theme\": \"Midnight\",\n  \"quick_wheel_preset\": \"Balanced\",\n  \"quick_wheel_subfolder\": \"Dönüştürülenler\",\n  \"quick_wheel_jpg_quality\": 88,\n  \"recent_files\": [\"C:\\\\PDF\\\\Sözleşme.pdf\"]\n}\n";
+
+    std::fs::write(&grid_cfg, grid_bom_json).unwrap();
+    std::fs::write(&write_cfg, write_bom_json).unwrap();
+    std::fs::write(&press_cfg, press_bom_json).unwrap();
+
+    for &mode in ThemeMode::ALL {
+        patch_theme_in_json_file(&grid_cfg, mode).unwrap();
+        patch_theme_in_json_file(&write_cfg, mode).unwrap();
+        patch_theme_in_json_file(&press_cfg, mode).unwrap();
+
+        let gv: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&grid_cfg).unwrap()).unwrap();
+        assert_eq!(gv["theme"], mode.serde_name());
+        assert_eq!(gv["default_font_name"], "Calibri");
+        assert_eq!(gv["saved_cell_styles"][0]["name"], "Başlık KDV");
+        assert_eq!(gv["side_by_side_sync_scroll"], true);
+
+        let wv: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&write_cfg).unwrap()).unwrap();
+        assert_eq!(wv["theme"], mode.serde_name());
+        assert_eq!(wv["default_font"], "Georgia");
+        assert_eq!(wv["pinned_qat_actions"].as_array().unwrap().len(), 4);
+        assert_eq!(wv["recent_files"][0], "C:\\Belgeler\\Şirket_Raporu.docx");
+
+        let pv: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&press_cfg).unwrap()).unwrap();
+        assert_eq!(pv["theme"], mode.serde_name());
+        assert_eq!(pv["quick_wheel_preset"], "Balanced");
+        assert_eq!(pv["quick_wheel_subfolder"], "Dönüştürülenler");
+        assert_eq!(pv["quick_wheel_jpg_quality"], 88);
+    }
+
+    // UTF-8 BOM in AnvilForge's own settings.json loads cleanly without corrupt backup
+    let forge_bom_cfg = tmp.path().join("forge_bom_settings.json");
+    std::fs::write(
+        &forge_bom_cfg,
+        "\u{FEFF}{\"theme\":\"Midnight\",\"default_font\":\"Segoe UI\",\"minimize_to_tray\":true}",
+    )
+    .unwrap();
+    let loaded_forge = ForgeSettings::load_from_path(&forge_bom_cfg);
+    assert_eq!(loaded_forge.theme, ThemeMode::Midnight);
+    assert_eq!(loaded_forge.default_font, "Segoe UI");
+    assert!(loaded_forge.minimize_to_tray);
+    assert!(
+        forge_bom_cfg.exists(),
+        "UTF-8 BOM'lu geçerli settings.json bozuk (.corrupt.bak) diye taşınmamalı!"
+    );
+
+    // UTF-8 BOM in recent_files.json + remove_recent_from_all_sources preserves sibling keys
+    let grid_recent = tmp.path().join("grid_recent.json");
+    std::fs::write(
+        &grid_recent,
+        "\u{FEFF}[\"C:\\\\Tablo\\\\Bütçe_2026.xlsx\"]",
+    )
+    .unwrap();
+    let collected = collect_recent_files_from_all(
+        &grid_recent,
+        &write_cfg,
+        Some(&press_cfg),
+        &ForgeSettings::default(),
+    );
+    assert_eq!(collected.len(), 3, "BOM'lu 3 kaynak dosyadan tüm son dosyalar okunmalı!");
+    remove_recent_from_all_sources(
+        &grid_recent,
+        &write_cfg,
+        Some(&press_cfg),
+        &[
+            PathBuf::from(r"C:\Tablo\Bütçe_2026.xlsx"),
+            PathBuf::from(r"C:\PDF\Sözleşme.pdf"),
+        ],
+    );
+    let pv_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&press_cfg).unwrap()).unwrap();
+    assert_eq!(pv_after["quick_wheel_subfolder"], "Dönüştürülenler");
+    assert!(pv_after["recent_files"].as_array().unwrap().is_empty());
+
+    // ---------------------------------------------------------------------
+    // 2. Batch Updater Cancel & Partial Failure Retry Recovery
+    // ---------------------------------------------------------------------
+    let cancel_out = tmp.path().join("cancelled_setup.exe");
+    let cancel_flag = AtomicBool::new(true);
+    let cancel_res = stream_verified_installer_to_file_cancellable(
+        &b"MZ\x90\x00dummy_installer_payload"[..],
+        Some(25),
+        10,
+        &cancel_out,
+        Some(&cancel_flag),
+        |_| {},
+    );
+    assert!(cancel_res.is_err());
+    assert!(
+        !cancel_out.exists(),
+        "İptal edilen indirmede geçici kurulum dosyası silinmiş olmalı!"
+    );
+
+    let ctx = egui::Context::default();
+    let mut app = AnvilForgeApp::new(&ctx);
+    let fake_exe = tmp.path().join("AnvilGrid.exe");
+    std::fs::write(&fake_exe, b"MZ").unwrap();
+    if let Some(g) = app.app_entry_mut(AppId::AnvilGrid) {
+        g.installed = Some(InstalledInfo {
+            exe_path: fake_exe.clone(),
+            version: Some("9.5.0".to_string()),
+            is_custom_path: false,
+            uninstaller_path: None,
+        });
+        g.latest_version = Some("9.5.2".to_string());
+        g.latest_download_url =
+            Some("https://github.com/mertdmrc8/AnvilGrid/releases/download/v9.5.2/AnvilGrid-Setup-v9.5.2.exe".to_string());
+        g.latest_is_setup = true;
+    }
+    if let Some(w) = app.app_entry_mut(AppId::AnvilWrite) {
+        w.installed = Some(InstalledInfo {
+            exe_path: fake_exe.clone(),
+            version: Some("3.12.0".to_string()),
+            is_custom_path: false,
+            uninstaller_path: None,
+        });
+        w.latest_version = Some("3.12.2".to_string());
+        w.latest_download_url =
+            Some("https://github.com/mertdmrc8/AnvilWrite/releases/download/v3.12.2/AnvilWrite-Setup-v3.12.2.exe".to_string());
+        w.latest_is_setup = true;
+    }
+    app.update_all_available(&ctx);
+    assert!(app.batch_update.is_running());
+    app.cancel_batch_update();
+    assert!(app.batch_update.is_cancel_requested());
+
+    app.send_test_bg_event(ForgeBgEvent::BatchItemUpdate {
+        target: UpdateTarget::App(AppId::AnvilGrid),
+        state: BatchItemState::Updated,
+    });
+    app.send_test_bg_event(ForgeBgEvent::BatchItemUpdate {
+        target: UpdateTarget::App(AppId::AnvilWrite),
+        state: BatchItemState::Cancelled,
+    });
+    app.send_test_bg_event(ForgeBgEvent::BatchFinished {
+        updated_count: 1,
+        error_count: 0,
+        has_self_update: false,
+    });
+    app.active_tab = NavTab::Apps;
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        app.set_theme(&ctx, mode);
+        run_frame(&mut app, &ctx, Vec2::new(1140.0, 740.0), vec![]);
+        assert!(app.last_batch_strip_rect.is_some());
+    }
+    assert!(
+        app.status_banner
+            .as_ref()
+            .map(|(m, is_err)| !*is_err && m.contains("1 iptal edildi"))
+            .unwrap_or(false),
+        "İptal özeti doğru yansıtılmalı: {:?}",
+        app.status_banner
+    );
+    assert_eq!(
+        app.batch_update.failed_or_cancelled_targets(),
+        vec![UpdateTarget::App(AppId::AnvilWrite)]
+    );
+    app.retry_failed_batch_updates(&ctx);
+    assert!(app.batch_update.is_running());
+    assert_eq!(app.batch_update.items.len(), 1);
+    assert_eq!(
+        app.batch_update.items[0].target,
+        UpdateTarget::App(AppId::AnvilWrite)
+    );
+
+    // ---------------------------------------------------------------------
+    // 3. Cache Cleaner Protection (NEVER touches AutoRecover / backups / settings)
+    // ---------------------------------------------------------------------
+    let cache_root = tmp.path().join("cache_safety_root");
+    let backups_dir = cache_root.join("backups");
+    let autorecover_dir = cache_root.join("autorecover");
+    let recovery_dir = cache_root.join("recovery");
+    std::fs::create_dir_all(&backups_dir).unwrap();
+    std::fs::create_dir_all(&autorecover_dir).unwrap();
+    std::fs::create_dir_all(&recovery_dir).unwrap();
+
+    let disposable = cache_root.join("temp_dl_1.tmp");
+    let protected_backup = backups_dir.join("anvil-checkpoint-100-1-manual.anvilprofile.zip");
+    let protected_ar = autorecover_dir.join("unsaved.autorecover.json");
+    let protected_rec = recovery_dir.join("sheet_snapshot.bin");
+    let protected_cfg = cache_root.join("settings.json");
+
+    std::fs::write(&disposable, b"disposable_cache_bytes").unwrap();
+    std::fs::write(&protected_backup, b"important_backup").unwrap();
+    std::fs::write(&protected_ar, b"important_autorecover").unwrap();
+    std::fs::write(&protected_rec, b"important_recovery").unwrap();
+    std::fs::write(&protected_cfg, b"{}").unwrap();
+
+    let scan = scan_cleanable_cache_in(std::slice::from_ref(&cache_root));
+    assert_eq!(scan.file_count, 1, "Yalnızca tek kullanımlık dosya sayılmalı!");
+    let clean = clean_cache_in(std::slice::from_ref(&cache_root));
+    assert_eq!(clean.removed_files, 1);
+    assert!(!disposable.exists());
+    assert!(protected_backup.exists(), "Yedek dosyası asla silinmemeli!");
+    assert!(protected_ar.exists(), "AutoRecover dosyası asla silinmemeli!");
+    assert!(protected_rec.exists(), "Recovery dosyası asla silinmemeli!");
+    assert!(protected_cfg.exists(), "settings.json asla silinmemeli!");
+
+    // ---------------------------------------------------------------------
+    // 4. Default Apps & Custom App Path Hardening
+    // ---------------------------------------------------------------------
+    assert!(normalize_registry_exe_path(Path::new("AnvilGrid.exe")).is_err());
+    assert!(normalize_registry_exe_path(Path::new(r".\AnvilGrid.exe")).is_err());
+    assert!(normalize_registry_exe_path(Path::new(r"C:\%TEMP%\AnvilGrid.exe")).is_err());
+    assert_eq!(
+        normalize_registry_exe_path(Path::new(r"\\?\UNC\server\share\AnvilGrid.exe")).unwrap(),
+        r"\\server\share\AnvilGrid.exe"
+    );
+
+    let fake_bat = tmp.path().join("bad_script.bat");
+    std::fs::write(&fake_bat, b"@echo hi").unwrap();
+    assert!(validate_custom_app_exe_path(AppId::AnvilGrid, &fake_bat).is_err());
+    assert!(register_app_as_default(AppId::AnvilGrid, &fake_bat).is_err());
+    assert!(validate_custom_app_exe_path(AppId::AnvilGrid, &fake_exe).is_ok());
+
+    // ---------------------------------------------------------------------
+    // 5. File Preview Caps (Zip-Bomb Entry Cap, Corrupt PDF, Binary TXT, Image Headers)
+    // ---------------------------------------------------------------------
+    // 5a. Zip-bomb with >4096 entries rejected safely
+    let bomb_xlsx = tmp.path().join("entry_bomb.xlsx");
+    {
+        let f = std::fs::File::create(&bomb_xlsx).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for i in 0..4_150 {
+            zw.start_file(format!("e{}.txt", i), opts).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    let bomb_prev = inspect_file_preview(&bomb_xlsx);
+    assert!(
+        bomb_prev
+            .excerpt_lines
+            .iter()
+            .any(|l| l.contains("okunamadı")),
+        "4096+ girdili zip-bomb güvenli biçimde reddedilmeli: {:?}",
+        bomb_prev.excerpt_lines
+    );
+
+    // 5b. Corrupt & 0-byte PDF detection
+    let bad_pdf = tmp.path().join("bozuk.pdf");
+    std::fs::write(&bad_pdf, b"NOT_A_PDF_HEADER").unwrap();
+    let bad_pdf_prev = inspect_file_preview(&bad_pdf);
+    assert!(bad_pdf_prev
+        .summary_badges
+        .iter()
+        .any(|b| b.contains("Bozuk")));
+
+    // 5c. Binary/NUL disguised .txt
+    let bin_txt = tmp.path().join("sahte_metin.txt");
+    std::fs::write(&bin_txt, b"MZ\x00\x00\x03\x00binary_payload").unwrap();
+    let bin_prev = inspect_file_preview(&bin_txt);
+    assert!(bin_prev
+        .summary_badges
+        .iter()
+        .any(|b| b.contains("İkili")));
+
+    // 5d. Zero-allocation Image Header Preview (PNG, GIF, BMP, JPEG, WebP)
+    let mut png_hdr = vec![0u8; 24];
+    png_hdr[0..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    png_hdr[12..16].copy_from_slice(b"IHDR");
+    png_hdr[16..20].copy_from_slice(&1920u32.to_be_bytes());
+    png_hdr[20..24].copy_from_slice(&1080u32.to_be_bytes());
+    assert_eq!(
+        parse_image_dimensions_from_header(&png_hdr),
+        Some((1920, 1080, "PNG"))
+    );
+
+    let png_path = tmp.path().join("ekran_goruntusu.png");
+    std::fs::write(&png_path, &png_hdr).unwrap();
+    let png_prev = inspect_file_preview(&png_path);
+    assert!(png_prev.summary_badges.iter().any(|b| b == "1920 × 1080 px"));
+
+    let mut gif_hdr = *b"GIF89a\x40\x01\xf0\x00"; // 320 x 240
+    assert_eq!(
+        parse_image_dimensions_from_header(&gif_hdr),
+        Some((320, 240, "GIF"))
+    );
+    gif_hdr[0] = b'X';
+    assert_eq!(parse_image_dimensions_from_header(&gif_hdr), None);
+
+    let jpeg_hdr: [u8; 15] = [
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x02, 0xD0, 0x05, 0x00, 0x01, 0x01, 0x11, 0x00,
+    ]; // 1280 x 720 (SOF0, 1 component, seg_len=11)
+    assert_eq!(
+        parse_image_dimensions_from_header(&jpeg_hdr),
+        Some((1280, 720, "JPEG"))
+    );
+
+    let mut webp_vp8x = vec![0u8; 30];
+    webp_vp8x[0..4].copy_from_slice(b"RIFF");
+    webp_vp8x[8..12].copy_from_slice(b"WEBP");
+    webp_vp8x[12..16].copy_from_slice(b"VP8X");
+    // 800x600 => width-1=799 (0x031F), height-1=599 (0x0257)
+    webp_vp8x[24..27].copy_from_slice(&[0x1F, 0x03, 0x00]);
+    webp_vp8x[27..30].copy_from_slice(&[0x57, 0x02, 0x00]);
+    assert_eq!(
+        parse_image_dimensions_from_header(&webp_vp8x),
+        Some((800, 600, "WebP"))
+    );
+
+    // ---------------------------------------------------------------------
+    // 6. Turkish Diacritic-Tolerant Fuzzy Search (Ctrl+K, Recent & Workspace)
+    // ---------------------------------------------------------------------
+    assert_eq!(fold_turkish_search("İSTANBUL"), "istanbul");
+    assert_eq!(fold_turkish_search("IŞIK"), "ışık");
+    assert_eq!(fold_turkish_ascii_search("Bütçe_Şirket_Öğrenci_Çalışma_Işık_İstanbul"), "butce_sirket_ogrenci_calisma_isik_istanbul");
+
+    assert!(fuzzy_match_score("Bütçe_2026.xlsx", "butce").is_some());
+    assert!(fuzzy_match_score("Şirket_Raporu.docx", "sirket").is_some());
+    assert!(fuzzy_match_score("Öğrenci_Listesi.xlsx", "ogrenci").is_some());
+    assert!(fuzzy_match_score("Çalışma_Planı.md", "calisma").is_some());
+    assert!(fuzzy_match_score("Işık_Analizi.pdf", "isik").is_some());
+    assert!(
+        fuzzy_match_score("Işık", "ışık").unwrap() > fuzzy_match_score("Işık", "isik").unwrap(),
+        "Birebir Türkçe eşleşme aksansız eşleşmeden yüksek puan almalı!"
+    );
+
+    let sample_recent = vec![
+        RecentFileEntry {
+            path: PathBuf::from(r"C:\Projeler\Bütçe_Şubat.xlsx"),
+            file_name: "Bütçe_Şubat.xlsx".to_string(),
+            folder_display: r"C:\Projeler".to_string(),
+            app: AppId::AnvilGrid,
+            pinned: false,
+            exists: true,
+            size_bytes: Some(1024),
+            modified_secs: Some(100),
+        },
+        RecentFileEntry {
+            path: PathBuf::from(r"C:\Çalışma\Öğrenci_Raporu.docx"),
+            file_name: "Öğrenci_Raporu.docx".to_string(),
+            folder_display: r"C:\Çalışma".to_string(),
+            app: AppId::AnvilWrite,
+            pinned: false,
+            exists: true,
+            size_bytes: Some(2048),
+            modified_secs: Some(200),
+        },
+    ];
+    assert_eq!(
+        filter_recent_entries(&sample_recent, RecentFilter::All, "butce").len(),
+        1
+    );
+    assert_eq!(
+        filter_recent_entries(&sample_recent, RecentFilter::All, "ogrenci").len(),
+        1
+    );
+    assert_eq!(
+        filter_recent_entries(&sample_recent, RecentFilter::All, "calisma").len(),
+        1
+    );
+
+    let sample_ws = vec![WorkspaceFileEntry {
+        path: PathBuf::from(r"C:\İşler\Şirket_Işık_Özeti.pdf"),
+        file_name: "Şirket_Işık_Özeti.pdf".to_string(),
+        relative_dir: "Arşiv".to_string(),
+        folder_root: PathBuf::from(r"C:\İşler"),
+        folder_name: "İşler".to_string(),
+        app: AppId::AnvilPress,
+        size_bytes: Some(4096),
+        modified_secs: Some(300),
+    }];
+    assert_eq!(filter_workspace_entries(&sample_ws, None, "sirket").len(), 1);
+    assert_eq!(filter_workspace_entries(&sample_ws, None, "isik").len(), 1);
+    assert_eq!(filter_workspace_entries(&sample_ws, None, "arsiv").len(), 1);
 }

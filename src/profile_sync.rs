@@ -635,7 +635,10 @@ fn sanitize_forge_settings_json_in_memory(
     existing_target_path: &Path,
     preserved: Option<&PreservedForgeLocalSettings>,
 ) -> Result<Vec<u8>, String> {
-    let mut val: serde_json::Value = serde_json::from_slice(raw_bytes).map_err(|e| {
+    let clean_bytes = raw_bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(raw_bytes);
+    let mut val: serde_json::Value = serde_json::from_slice(clean_bytes).map_err(|e| {
         format!(
             "Güvenlik/bütünlük ihlali: AnvilForge/settings.json ayrıştırılamadı: {}",
             e
@@ -666,7 +669,7 @@ fn sanitize_forge_settings_json_in_memory(
         obj.contains_key("custom_app_paths") || obj.contains_key("start_with_windows");
     let local_existing = fs::read_to_string(existing_target_path)
         .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(crate::settings::strip_utf8_bom(&s)).ok())
         .and_then(|v| v.as_object().cloned());
     let local_custom_paths = local_existing
         .as_ref()
@@ -973,7 +976,7 @@ pub fn import_profile_zip_into_with_preserved(
         if (buf.len() as u64) > MAX_PROFILE_FILE_BYTES {
             return Err("manifest.json boyut sınırını (4 MB) aşıyor.".to_string());
         }
-        let parsed: ProfileManifest = serde_json::from_str(&buf)
+        let parsed: ProfileManifest = serde_json::from_str(crate::settings::strip_utf8_bom(&buf))
             .map_err(|e| format!("manifest.json ayrıştırılamadı: {}", e))?;
         if parsed.format_version != PROFILE_FORMAT_VERSION {
             return Err(format!(

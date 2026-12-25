@@ -620,6 +620,7 @@ mod imp {
     static SHARED: Mutex<Option<Arc<TrayShared>>> = Mutex::new(None);
     static TRAY_ICON_HANDLE: AtomicIsize = AtomicIsize::new(0);
     static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+    static ACTIVATE_INSTANCE_MSG: AtomicU32 = AtomicU32::new(0);
 
     unsafe fn add_tray_icon(hwnd: Hwnd, icon: Hicon) {
         let mut nid = NotifyIconDataW::default();
@@ -761,6 +762,17 @@ mod imp {
         if tb_msg != 0 && msg == tb_msg {
             let icon = TRAY_ICON_HANDLE.load(Ordering::SeqCst);
             add_tray_icon(hwnd, icon);
+            return 0;
+        }
+        let act_msg = ACTIVATE_INSTANCE_MSG.load(Ordering::SeqCst);
+        if act_msg != 0 && msg == act_msg {
+            show_and_focus_main_window();
+            if let Ok(guard) = SHARED.lock() {
+                if let Some(ref sh) = *guard {
+                    let _ = sh.tx.send(TrayCommand::ShowWindow);
+                    sh.ctx.request_repaint();
+                }
+            }
             return 0;
         }
 
@@ -1011,6 +1023,10 @@ mod imp {
                 let tb_name = to_wide("TaskbarCreated");
                 let tb_msg = RegisterWindowMessageW(tb_name.as_ptr());
                 TASKBAR_CREATED_MSG.store(tb_msg, Ordering::SeqCst);
+
+                let act_name = to_wide(crate::win_chrome::ACTIVATE_INSTANCE_MSG_NAME);
+                let act_msg = RegisterWindowMessageW(act_name.as_ptr());
+                ACTIVATE_INSTANCE_MSG.store(act_msg, Ordering::SeqCst);
 
                 let hinst = GetModuleHandleW(std::ptr::null());
                 let cls_name = to_wide("AnvilForgeTrayWndClass");

@@ -16,6 +16,53 @@ use crate::theme::ThemeMode;
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const MAX_RECENT_PALETTE_COMMANDS: usize = 5;
+/// Ayar JSON dosyaları için güvenli okuma üst sınırı (4 MB).
+pub const MAX_SETTINGS_JSON_BYTES: u64 = 4 * 1024 * 1024;
+
+/// UTF-8 BOM (`\u{FEFF}`) önekini temizler (`serde_json` BOM'lu dosyalarda hata vermesin).
+pub(crate) fn strip_utf8_bom(s: &str) -> &str {
+    s.strip_prefix('\u{FEFF}').unwrap_or(s)
+}
+
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_json_file_safe(path: &Path) -> Result<String, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Dosya bilgisi okunamadı ({}): {}", path.display(), e))?;
+    if is_symlink_or_reparse_point(&meta) {
+        return Err(format!(
+            "Güvenlik ihlali: ayar dosyası sembolik bağlantı veya NTFS kavşağı içeriyor ({}).",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "Ayar yolu normal bir dosya değil ({}).",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_SETTINGS_JSON_BYTES {
+        return Err(format!(
+            "Ayar dosyası güvenli boyut sınırını (4 MB) aşıyor ({}).",
+            path.display()
+        ));
+    }
+    fs::read_to_string(path)
+        .map_err(|e| format!("Okuma hatası ({}): {}", path.display(), e))
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -178,12 +225,13 @@ impl ForgeSettings {
     }
 
     pub fn load_from_path(path: &Path) -> Self {
-        if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw) {
+        if let Ok(raw) = read_json_file_safe(path) {
+            let clean = strip_utf8_bom(&raw);
+            if let Ok(mut parsed) = serde_json::from_str::<Self>(clean) {
                 parsed.normalize_hidden_recent_files();
                 return parsed;
             }
-            if !raw.trim().is_empty() {
+            if !clean.trim().is_empty() {
                 let ts = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_secs())
@@ -365,44 +413,10 @@ impl ForgeSettings {
 }
 
 /// Bir hedef uygulamanın `settings.json` dosyasında YALNIZCA `"theme"` anahtarını atomik olarak günceller;
-/// bozuk/kilitli bir mevcut dosyayı asla sessizce boşaltıp kullanıcı ayarlarını silmez.
+/// UTF-8 BOM'lu veya biçimli JSON dosyalarındaki tüm kardeş alanları (`saved_cell_styles`,
+/// `pinned_qat_actions`, `quick_wheel_*` vb.) birebir korur ve bozuk/kilitli/sembolik dosyaları asla ezmez.
 pub fn patch_theme_in_json_file(settings_path: &Path, theme: ThemeMode) -> Result<(), String> {
-    let mut val = if settings_path.exists() {
-        let raw = fs::read_to_string(settings_path)
-            .map_err(|e| format!("Okuma hatası ({}): {}", settings_path.display(), e))?;
-        if raw.trim().is_empty() {
-            serde_json::json!({})
-        } else {
-            match serde_json::from_str::<serde_json::Value>(&raw) {
-                Ok(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
-                Ok(_) => {
-                    return Err(format!(
-                        "Ayar dosyası JSON nesnesi değil, veri kaybını önlemek için atlandı: {}",
-                        settings_path.display()
-                    ));
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "Ayar dosyası ayrıştırılamadı (koruma amaçlı üzerine yazılmadı): {}",
-                        e
-                    ));
-                }
-            }
-        }
-    } else {
-        serde_json::json!({})
-    };
-
-    if let Some(obj) = val.as_object_mut() {
-        obj.insert(
-            "theme".to_string(),
-            serde_json::Value::String(theme.serde_name().to_string()),
-        );
-    }
-
-    let serialized = serde_json::to_string_pretty(&val)
-        .map_err(|e| format!("JSON serileştirme hatası: {}", e))?;
-    write_file_atomic(settings_path, &serialized)
+    patch_string_key_in_json_file(settings_path, "theme", theme.serde_name())
 }
 
 /// Seçili varsayılan yazı tipini `AnvilWrite` (`default_font`) ve `AnvilGrid` (`default_font_name`)
@@ -431,15 +445,36 @@ fn patch_string_key_in_json_file(
     key: &str,
     value: &str,
 ) -> Result<(), String> {
+    if let Some(parent) = settings_path.parent() {
+        if let Ok(pmeta) = fs::symlink_metadata(parent) {
+            if is_symlink_or_reparse_point(&pmeta) {
+                return Err(format!(
+                    "Güvenlik ihlali: ayar klasörü sembolik bağlantı içeriyor ({}).",
+                    parent.display()
+                ));
+            }
+        }
+    }
     let mut val = if settings_path.exists() {
-        let raw = fs::read_to_string(settings_path)
-            .map_err(|e| format!("Okuma hatası ({}): {}", settings_path.display(), e))?;
-        if raw.trim().is_empty() {
+        let raw = read_json_file_safe(settings_path)?;
+        let clean = strip_utf8_bom(&raw);
+        if clean.trim().is_empty() {
             serde_json::json!({})
         } else {
-            match serde_json::from_str::<serde_json::Value>(&raw) {
+            match serde_json::from_str::<serde_json::Value>(clean) {
                 Ok(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
-                _ => return Err("Ayar dosyası geçerli JSON nesnesi değil.".to_string()),
+                Ok(_) => {
+                    return Err(format!(
+                        "Ayar dosyası JSON nesnesi değil, veri kaybını önlemek için atlandı: {}",
+                        settings_path.display()
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Ayar dosyası ayrıştırılamadı (koruma amaçlı üzerine yazılmadı): {}",
+                        e
+                    ));
+                }
             }
         }
     } else {

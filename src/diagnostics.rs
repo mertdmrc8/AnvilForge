@@ -123,11 +123,44 @@ pub fn default_cleanable_targets() -> Vec<PathBuf> {
     let downloads_dir = std::env::temp_dir().join("AnvilForge_Downloads");
 
     for candidate in [cache_dir, downloads_dir] {
-        if candidate != app_data_root && candidate.exists() && !targets.contains(&candidate) {
+        if candidate != app_data_root
+            && !is_protected_cache_entry(&candidate)
+            && fs::symlink_metadata(&candidate)
+                .map(|m| !is_symlink_or_reparse_point(&m))
+                .unwrap_or(false)
+            && !targets.contains(&candidate)
+        {
             targets.push(candidate);
         }
     }
     targets
+}
+
+/// Önbellek temizleyicinin hiçbir koşulda dokunmaması gereken kullanıcı yedeklerini,
+/// AutoRecover anlık görüntülerini ve yapılandırma dosyalarını korur.
+pub(crate) fn is_protected_cache_entry(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "backups"
+            | "backup"
+            | "autorecover"
+            | "auto_recover"
+            | "recovery"
+            | "restore_points"
+            | "settings.json"
+            | "recent_files.json"
+            | "bridge_last_table.json"
+    ) {
+        return true;
+    }
+    lower.ends_with(".anvilprofile.zip")
+        || lower.contains("autorecover")
+        || lower.contains(".recovery.")
+        || lower.ends_with(".bak")
 }
 
 /// Verilen klasör veya dosya yollarındaki temizlenebilir önbellek boyutunu ve dosya sayısını tarar.
@@ -159,7 +192,7 @@ fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
 }
 
 fn scan_path_recursive(path: &Path, depth: usize, report: &mut CacheScanReport) {
-    if depth > MAX_CACHE_SCAN_DEPTH {
+    if depth > MAX_CACHE_SCAN_DEPTH || is_protected_cache_entry(path) {
         return;
     }
     let Ok(meta) = fs::symlink_metadata(path) else {
@@ -196,7 +229,7 @@ fn clean_path_recursive(
     is_root: bool,
     report: &mut CacheCleanReport,
 ) {
-    if depth > MAX_CACHE_SCAN_DEPTH {
+    if depth > MAX_CACHE_SCAN_DEPTH || is_protected_cache_entry(path) {
         return;
     }
     let Ok(meta) = fs::symlink_metadata(path) else {

@@ -43,7 +43,8 @@ fn friendly_type_name(app: AppId, ext: &str) -> String {
 }
 
 /// Kayıt defteri komut satırına yazılacak `.exe` yolunu normalize eder:
-/// `/` → `\` dönüştürür, `< 260` karakterse `\\?\` önekini temizler ve `"` veya kontrol karakterlerini reddeder.
+/// `/` → `\` dönüştürür, `< 260` karakterse `\\?\` önekini temizler; göreceli yolları,
+/// ortam değişkeni (`%`) enjeksiyonunu, `"` ve kontrol karakterlerini reddeder.
 pub fn normalize_registry_exe_path(exe_path: &Path) -> Result<String, String> {
     let mut s = exe_path.to_string_lossy().replace('/', "\\");
     if s.len() >= 8 && s.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
@@ -60,10 +61,21 @@ pub fn normalize_registry_exe_path(exe_path: &Path) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("Çalıştırılabilir dosya yolu boş olamaz.".to_string());
     }
-    if trimmed.contains('"') || trimmed.chars().any(char::is_control) {
+    if trimmed.contains('"') || trimmed.contains('%') || trimmed.chars().any(char::is_control) {
         return Err(
-            "Çalıştırılabilir dosya yolu geçersiz tırnak veya kontrol karakteri içeriyor."
+            "Çalıştırılabilir dosya yolu geçersiz tırnak, '%' veya kontrol karakteri içeriyor."
                 .to_string(),
+        );
+    }
+    let is_abs_drive = trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && trimmed.as_bytes()[2] == b'\\';
+    let is_unc = trimmed.starts_with(r"\\") && trimmed.len() > 2;
+    let is_unix_abs = cfg!(not(windows)) && trimmed.starts_with('/');
+    if !(is_abs_drive || is_unc || is_unix_abs) {
+        return Err(
+            "Çalıştırılabilir dosya yolu tam (mutlak) bir yol olmalıdır.".to_string(),
         );
     }
     Ok(trimmed.to_string())
@@ -152,11 +164,40 @@ pub fn default_app_registry_entries(app: AppId, exe_path: &Path) -> Vec<Registry
 /// Kurulu bir Anvil uygulamasını geçerli kullanıcı (`HKCU`) için Windows varsayılan program
 /// adayı olarak kaydeder. Başarılıysa kaydedilen uzantı sayısını döndürür.
 pub fn register_app_as_default(app: AppId, exe_path: &Path) -> Result<usize, String> {
-    if !exe_path.is_file() {
-        return Err(format!(
+    let meta = std::fs::symlink_metadata(exe_path).map_err(|_| {
+        format!(
             "{} çalıştırılabilir dosyası bulunamadı: {}",
             app.name(),
             exe_path.display()
+        )
+    })?;
+    let is_reparse = meta.file_type().is_symlink() || {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            (meta.file_attributes() & 0x0400) != 0
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    };
+    if is_reparse || !meta.is_file() {
+        return Err(format!(
+            "{} çalıştırılabilir yolu geçerli bir yerel dosya değil: {}",
+            app.name(),
+            exe_path.display()
+        ));
+    }
+    let is_exe = exe_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false);
+    if !is_exe {
+        return Err(format!(
+            "{} için yalnızca .exe çalıştırılabilir dosyası varsayılan program olarak kaydedilebilir.",
+            app.name()
         ));
     }
     let _validated = normalize_registry_exe_path(exe_path)?;

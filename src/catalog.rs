@@ -255,21 +255,50 @@ pub fn fold_turkish_search(s: &str) -> String {
     out
 }
 
-/// Türkçe duyarlı alt-dize ve bulanık (fuzzy) eşleştirme puanlayıcısı.
-/// Eşleşme varsa yüksekten düşüğe sıralanabilir pozitif bir puan döner.
-pub fn fuzzy_match_score(haystack: &str, query: &str) -> Option<i32> {
-    let q = fold_turkish_search(query.trim());
+/// Türkçe aksan/nokta toleranslı ASCII katlama (`İ/I/ı -> i`, `ş/Ş -> s`, `ğ/Ğ -> g`,
+/// `ç/Ç -> c`, `ö/Ö -> o`, `ü/Ü -> u`): klavyede aksansız yazılan sorguların
+/// (`butce`, `sirket`, `calisma`, `ogrenci`, `isik`) Türkçe dosya adlarıyla eşleşmesini sağlar.
+pub fn fold_turkish_ascii_search(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in fold_turkish_search(s).chars() {
+        match ch {
+            'ı' => out.push('i'),
+            'ş' => out.push('s'),
+            'ğ' => out.push('g'),
+            'ç' => out.push('c'),
+            'ö' => out.push('o'),
+            'ü' => out.push('u'),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Hem birebir Türkçe hem de aksansız ASCII arama eşleşmesini denetler.
+pub fn turkish_search_contains(haystack: &str, query: &str) -> bool {
+    let q_trim = query.trim();
+    if q_trim.is_empty() {
+        return true;
+    }
+    let q_tr = fold_turkish_search(q_trim);
+    if fold_turkish_search(haystack).contains(&q_tr) {
+        return true;
+    }
+    let q_ascii = fold_turkish_ascii_search(q_trim);
+    !q_ascii.is_empty() && fold_turkish_ascii_search(haystack).contains(&q_ascii)
+}
+
+fn score_folded_match(h: &str, q: &str) -> Option<i32> {
     if q.is_empty() {
         return Some(0);
     }
-    let h = fold_turkish_search(haystack);
     if h == q {
         return Some(1000);
     }
-    if h.starts_with(&q) {
+    if h.starts_with(q) {
         return Some(820 - (h.chars().count().min(200) as i32));
     }
-    if let Some(byte_pos) = h.find(&q) {
+    if let Some(byte_pos) = h.find(q) {
         let char_pos = h[..byte_pos].chars().count().min(200) as i32;
         let boundary_bonus = if byte_pos == 0 {
             40
@@ -318,6 +347,24 @@ pub fn fuzzy_match_score(haystack: &str, query: &str) -> Option<i32> {
         }
     }
     None
+}
+
+/// Türkçe duyarlı alt-dize ve bulanık (fuzzy) eşleştirme puanlayıcısı.
+/// Önce birebir Türkçe karakter eşleşmesini dener; eşleşme yoksa aksan toleranslı
+/// (`İ/I/ı->i`, `ş->s`, `ğ->g`, `ç->c`, `ö->o`, `ü->u`) eşleştirmeye düşer.
+pub fn fuzzy_match_score(haystack: &str, query: &str) -> Option<i32> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    let q_tr = fold_turkish_search(trimmed);
+    let h_tr = fold_turkish_search(haystack);
+    if let Some(sc) = score_folded_match(&h_tr, &q_tr) {
+        return Some(sc);
+    }
+    let q_ascii = fold_turkish_ascii_search(trimmed);
+    let h_ascii = fold_turkish_ascii_search(haystack);
+    score_folded_match(&h_ascii, &q_ascii).map(|sc| (sc - 15).max(1))
 }
 
 /// Windows NTFS değişmez (invariant) dosya yolu tekilleştirme anahtarı:
@@ -399,6 +446,60 @@ pub fn validate_external_url(url: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Kullanıcı tarafından seçilen özel uygulama `.exe` yolunu doğrular:
+/// var olan normal bir `.exe` dosyası olmalı, sembolik bağlantı/kavşak veya geçersiz tırnak/kontrol
+/// karakteri içermemelidir.
+pub fn validate_custom_app_exe_path(id: AppId, path: &Path) -> Result<PathBuf, String> {
+    let _norm = crate::default_apps::normalize_registry_exe_path(path)?;
+    let meta = std::fs::symlink_metadata(path).map_err(|_| {
+        format!(
+            "{} için seçilen dosya bulunamadı: {}",
+            id.name(),
+            path.display()
+        )
+    })?;
+    if is_symlink_or_reparse_point(&meta) {
+        return Err(format!(
+            "Güvenlik ihlali: {} özel yolu sembolik bağlantı veya NTFS kavşağı olamaz.",
+            id.name()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "{} özel yolu geçerli bir dosya değil: {}",
+            id.name(),
+            path.display()
+        ));
+    }
+    let is_exe = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false);
+    if !is_exe {
+        return Err(format!(
+            "{} özel yolu bir .exe çalıştırılabilir dosyası olmalıdır.",
+            id.name()
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
 /// Belirli bir uygulamanın kurulu `.exe` yolunu ve sürümünü algılar.
 pub fn detect_installed_app(
     id: AppId,
@@ -412,7 +513,7 @@ pub fn detect_installed_app(
 
     // 1. Kullanıcının özel belirlediği yol (kayıt defteri sürümü yalnızca aynı exe ise eşleştirilir!)
     if let Some(custom) = custom_paths.get(&id) {
-        if custom.is_file() {
+        if validate_custom_app_exe_path(id, custom).is_ok() {
             let matching_ver = reg_info.as_ref().and_then(|(rdir, rver)| {
                 let reg_exe = rdir.join(id.exe_name());
                 if normalize_path_key(&reg_exe) == normalize_path_key(custom) {

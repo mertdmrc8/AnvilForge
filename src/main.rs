@@ -42,6 +42,12 @@ fn load_window_icon() -> Option<Arc<egui::IconData>> {
 fn main() -> eframe::Result<()> {
     win_chrome::init_app_user_model_id();
     let start_minimized = std::env::args().any(|a| a == "--minimized");
+    // Tek örnek (single-instance) koruması: zaten çalışan AnvilForge varsa (tepside gizli olsa dahi)
+    // mevcut pencereyi öne getirir ve çift süreç / çift tepsi simgesi oluşmasını önler.
+    let Some(_single_instance_guard) = win_chrome::try_acquire_single_instance(!start_minimized)
+    else {
+        return Ok(());
+    };
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("Anvil Forge v{}", updater::CURRENT_VERSION))

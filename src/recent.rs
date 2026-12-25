@@ -6,8 +6,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use crate::catalog::{fold_turkish_search, normalize_path_key, route_file_to_app, AppId};
-use crate::settings::{local_app_data_root, write_file_atomic, ForgeSettings};
+use crate::catalog::{normalize_path_key, route_file_to_app, turkish_search_contains, AppId};
+use crate::settings::{
+    local_app_data_root, strip_utf8_bom, write_file_atomic, ForgeSettings, MAX_SETTINGS_JSON_BYTES,
+};
+
+fn read_recent_json_safe(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if is_symlink_or_reparse_point(&meta) || !meta.is_file() || meta.len() > MAX_SETTINGS_JSON_BYTES {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
 
 #[derive(Clone, Debug)]
 pub struct RecentFileEntry {
@@ -66,8 +76,8 @@ pub fn collect_recent_files_from_all(
     }
 
     // 2. AnvilGrid `recent_files.json` (`Vec<PathBuf>`)
-    if let Ok(raw) = fs::read_to_string(grid_recent_path) {
-        if let Ok(paths) = serde_json::from_str::<Vec<PathBuf>>(&raw) {
+    if let Some(raw) = read_recent_json_safe(grid_recent_path) {
+        if let Ok(paths) = serde_json::from_str::<Vec<PathBuf>>(strip_utf8_bom(&raw)) {
             for p in paths {
                 let app = route_file_to_app(&p).unwrap_or(AppId::AnvilGrid);
                 raw_entries.push((p, app));
@@ -76,8 +86,8 @@ pub fn collect_recent_files_from_all(
     }
 
     // 3. AnvilWrite `settings.json` (`recent_files: Vec<String>`)
-    if let Ok(raw) = fs::read_to_string(write_settings_path) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+    if let Some(raw) = read_recent_json_safe(write_settings_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(strip_utf8_bom(&raw)) {
             if let Some(arr) = val.get("recent_files").and_then(|v| v.as_array()) {
                 for item in arr {
                     if let Some(s) = item.as_str() {
@@ -92,8 +102,8 @@ pub fn collect_recent_files_from_all(
 
     // 4. AnvilPress `settings.json` (`recent_files: Vec<String>`)
     if let Some(press_path) = press_settings_path {
-        if let Ok(raw) = fs::read_to_string(press_path) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+        if let Some(raw) = read_recent_json_safe(press_path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(strip_utf8_bom(&raw)) {
                 if let Some(arr) = val.get("recent_files").and_then(|v| v.as_array()) {
                     for item in arr {
                         if let Some(s) = item.as_str() {
@@ -160,34 +170,18 @@ pub fn collect_recent_files_from_all(
 
 /// Seçilen yolları `AnvilGrid/recent_files.json` ve `AnvilWrite/settings.json` son dosyalar listelerinden
 /// diğer tüm ayarları koruyarak atomik olarak kaldırır (diskteki asıl dosyaya DOKUNMAZ!).
+#[cfg(test)]
 pub fn remove_recent_from_sources(
     grid_recent_path: &Path,
     write_settings_path: &Path,
     targets: &[PathBuf],
 ) {
-    let keys: HashSet<String> = targets
-        .iter()
-        .map(|p| normalize_path_key(p))
-        .filter(|k| !k.is_empty())
-        .collect();
-    if keys.is_empty() {
-        return;
-    }
+    remove_recent_from_all_sources(grid_recent_path, write_settings_path, None, targets);
+}
 
-    if let Ok(raw) = fs::read_to_string(grid_recent_path) {
-        if let Ok(mut paths) = serde_json::from_str::<Vec<PathBuf>>(&raw) {
-            let before = paths.len();
-            paths.retain(|p| !keys.contains(&normalize_path_key(p)));
-            if paths.len() != before {
-                if let Ok(json) = serde_json::to_string_pretty(&paths) {
-                    let _ = write_file_atomic(grid_recent_path, &json);
-                }
-            }
-        }
-    }
-
-    if let Ok(raw) = fs::read_to_string(write_settings_path) {
-        if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) {
+fn remove_recent_from_settings_object(settings_path: &Path, keys: &HashSet<String>) {
+    if let Some(raw) = read_recent_json_safe(settings_path) {
+        if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(strip_utf8_bom(&raw)) {
             let mut changed = false;
             if let Some(arr) = val.get_mut("recent_files").and_then(|v| v.as_array_mut()) {
                 let before = arr.len();
@@ -200,10 +194,43 @@ pub fn remove_recent_from_sources(
             }
             if changed {
                 if let Ok(json) = serde_json::to_string_pretty(&val) {
-                    let _ = write_file_atomic(write_settings_path, &json);
+                    let _ = write_file_atomic(settings_path, &json);
                 }
             }
         }
+    }
+}
+
+pub fn remove_recent_from_all_sources(
+    grid_recent_path: &Path,
+    write_settings_path: &Path,
+    press_settings_path: Option<&Path>,
+    targets: &[PathBuf],
+) {
+    let keys: HashSet<String> = targets
+        .iter()
+        .map(|p| normalize_path_key(p))
+        .filter(|k| !k.is_empty())
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+
+    if let Some(raw) = read_recent_json_safe(grid_recent_path) {
+        if let Ok(mut paths) = serde_json::from_str::<Vec<PathBuf>>(strip_utf8_bom(&raw)) {
+            let before = paths.len();
+            paths.retain(|p| !keys.contains(&normalize_path_key(p)));
+            if paths.len() != before {
+                if let Ok(json) = serde_json::to_string_pretty(&paths) {
+                    let _ = write_file_atomic(grid_recent_path, &json);
+                }
+            }
+        }
+    }
+
+    remove_recent_from_settings_object(write_settings_path, &keys);
+    if let Some(press_path) = press_settings_path {
+        remove_recent_from_settings_object(press_path, &keys);
     }
 }
 
@@ -212,8 +239,7 @@ pub fn remove_recent_from_app_files(targets: &[PathBuf]) {
     let grid_recent = root.join("AnvilGrid").join("recent_files.json");
     let write_settings = root.join("AnvilWrite").join("settings.json");
     let press_settings = root.join("AnvilPress").join("settings.json");
-    remove_recent_from_sources(&grid_recent, &write_settings, targets);
-    remove_recent_from_sources(&grid_recent, &press_settings, targets);
+    remove_recent_from_all_sources(&grid_recent, &write_settings, Some(&press_settings), targets);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,15 +286,15 @@ pub fn filter_recent_entries<'a>(
     filter: RecentFilter,
     query: &str,
 ) -> Vec<&'a RecentFileEntry> {
-    let q = fold_turkish_search(query.trim());
+    let trimmed = query.trim();
     entries
         .iter()
         .filter(|e| filter.matches(e))
         .filter(|e| {
-            q.is_empty()
-                || fold_turkish_search(&e.file_name).contains(&q)
-                || fold_turkish_search(&e.folder_display).contains(&q)
-                || fold_turkish_search(e.app.name()).contains(&q)
+            trimmed.is_empty()
+                || turkish_search_contains(&e.file_name, trimmed)
+                || turkish_search_contains(&e.folder_display, trimmed)
+                || turkish_search_contains(e.app.name(), trimmed)
         })
         .collect()
 }
@@ -471,15 +497,16 @@ pub fn filter_workspace_entries<'a>(
     app_filter: Option<AppId>,
     query: &str,
 ) -> Vec<&'a WorkspaceFileEntry> {
-    let q = fold_turkish_search(query.trim());
+    let trimmed = query.trim();
     entries
         .iter()
         .filter(|e| app_filter.map(|a| e.app == a).unwrap_or(true))
         .filter(|e| {
-            q.is_empty()
-                || fold_turkish_search(&e.file_name).contains(&q)
-                || fold_turkish_search(&e.relative_dir).contains(&q)
-                || fold_turkish_search(e.app.name()).contains(&q)
+            trimmed.is_empty()
+                || turkish_search_contains(&e.file_name, trimmed)
+                || turkish_search_contains(&e.relative_dir, trimmed)
+                || turkish_search_contains(&e.folder_name, trimmed)
+                || turkish_search_contains(e.app.name(), trimmed)
         })
         .collect()
 }

@@ -8,7 +8,7 @@
 
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -493,6 +493,7 @@ pub enum BatchItemState {
     ReadyToInstall,
     Installing,
     Updated,
+    Cancelled,
     Error(String),
 }
 
@@ -504,6 +505,7 @@ impl BatchItemState {
             Self::ReadyToInstall => "Sırada...".to_string(),
             Self::Installing => "Kuruluyor...".to_string(),
             Self::Updated => "Güncellendi".to_string(),
+            Self::Cancelled => "İptal Edildi".to_string(),
             Self::Error(_) => "Hata".to_string(),
         }
     }
@@ -514,12 +516,12 @@ impl BatchItemState {
             Self::Downloading { pct } => ((*pct).min(100) as f32 / 100.0) * 0.70,
             Self::ReadyToInstall => 0.75,
             Self::Installing => 0.88,
-            Self::Updated | Self::Error(_) => 1.0,
+            Self::Updated | Self::Cancelled | Self::Error(_) => 1.0,
         }
     }
 
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Updated | Self::Error(_))
+        matches!(self, Self::Updated | Self::Cancelled | Self::Error(_))
     }
 }
 
@@ -534,6 +536,7 @@ pub struct BatchUpdateState {
     pub active: bool,
     pub finished: bool,
     pub items: Vec<BatchItemProgress>,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
 }
 
 impl BatchUpdateState {
@@ -547,6 +550,35 @@ impl BatchUpdateState {
             .collect();
         self.active = !self.items.is_empty();
         self.finished = false;
+        self.cancel_flag = if self.active {
+            Some(Arc::new(AtomicBool::new(false)))
+        } else {
+            None
+        };
+    }
+
+    pub fn request_cancel(&self) -> bool {
+        if let Some(ref flag) = self.cancel_flag {
+            flag.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_cancel_requested(&self) -> bool {
+        self.cancel_flag
+            .as_ref()
+            .map(|f| f.load(Ordering::SeqCst))
+            .unwrap_or(false)
+    }
+
+    pub fn failed_or_cancelled_targets(&self) -> Vec<UpdateTarget> {
+        self.items
+            .iter()
+            .filter(|i| matches!(i.state, BatchItemState::Error(_) | BatchItemState::Cancelled))
+            .map(|i| i.target)
+            .collect()
     }
 
     pub fn set_state(&mut self, target: UpdateTarget, state: BatchItemState) {
@@ -577,6 +609,7 @@ impl BatchUpdateState {
         self.active = false;
         self.finished = false;
         self.items.clear();
+        self.cancel_flag = None;
     }
 }
 
@@ -794,17 +827,43 @@ pub fn check_all_releases_async(generation: u64, tx: Sender<ForgeBgEvent>, ctx: 
 /// Akıştan gelen veriyi PE `MZ` başlığı, boyut üst sınırı (`MAX_INSTALLER_BYTES`) ve
 /// `Content-Length` kesilme (truncation) denetimiyle doğrudan diske yazar.
 /// Herhangi bir doğrulama hatasında geçici dosyayı derhal siler.
+#[cfg(test)]
 pub(crate) fn stream_verified_installer_to_file<R, F>(
     reader: R,
     content_len: Option<u64>,
     min_bytes: u64,
     out_path: &Path,
+    on_progress: F,
+) -> Result<u64, String>
+where
+    R: Read,
+    F: FnMut(u8),
+{
+    stream_verified_installer_to_file_cancellable(
+        reader,
+        content_len,
+        min_bytes,
+        out_path,
+        None,
+        on_progress,
+    )
+}
+
+pub(crate) fn stream_verified_installer_to_file_cancellable<R, F>(
+    reader: R,
+    content_len: Option<u64>,
+    min_bytes: u64,
+    out_path: &Path,
+    cancel_flag: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> Result<u64, String>
 where
     R: Read,
     F: FnMut(u8),
 {
+    if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+        return Err("İndirme kullanıcı tarafından iptal edildi.".to_string());
+    }
     if let Some(expected) = content_len {
         if expected == 0 {
             return Err("İndirilen kurulum dosyası boş (Content-Length: 0).".to_string());
@@ -827,6 +886,9 @@ where
         on_progress(0);
 
         loop {
+            if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+                return Err("İndirme kullanıcı tarafından iptal edildi.".to_string());
+            }
             let n = capped_reader
                 .read(&mut buf)
                 .map_err(|e| format!("Akış okuma hatası: {}", e))?;
@@ -903,15 +965,19 @@ where
 }
 
 /// Kurulum paketini 64 KB sabit tamponla doğrudan diske akışlı olarak indirir (sıfır RAM sıçraması),
-/// canlı ilerleme yüzdesini bildirir ve hata/boyut/PE/kesilme ihlalinde yarım kalan dosyayı temizler.
+/// canlı ilerleme yüzdesini bildirir ve hata/boyut/PE/kesilme/iptal durumunda yarım kalan dosyayı temizler.
 fn download_installer_to_temp<F>(
     target: UpdateTarget,
     download_url: &str,
+    cancel_flag: Option<&AtomicBool>,
     on_progress: F,
 ) -> Result<PathBuf, String>
 where
     F: FnMut(u8),
 {
+    if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+        return Err("İndirme kullanıcı tarafından iptal edildi.".to_string());
+    }
     // İstek öncesi doğrulama: yalnızca https://github.com/mertdmrc8/... adresi kabul edilir
     let clean_url = validate_release_page_url(download_url)?;
 
@@ -956,11 +1022,12 @@ where
     );
     let out_path: PathBuf = dir.join(fname);
 
-    stream_verified_installer_to_file(
+    stream_verified_installer_to_file_cancellable(
         resp.into_reader(),
         content_len,
         MIN_INSTALLER_BYTES,
         &out_path,
+        cancel_flag,
         on_progress,
     )?;
     Ok(out_path)
@@ -968,8 +1035,10 @@ where
 
 /// Birden fazla güncel olmayan uygulamayı paralel indirme iş parçacıklarıyla indirir,
 /// ardından Inno Setup sessiz kurulumlarını (`/VERYSILENT /NORESTART`) çakışmasız biçimde sırayla çalıştırır.
+/// İptal bayrağı (`cancel_flag`) tetiklenirse kalan indirmeleri/kurulumları güvenle durdurup geçici dosyaları temizler.
 pub fn start_batch_parallel_update(
     jobs: Vec<(UpdateTarget, String)>,
+    cancel_flag: Arc<AtomicBool>,
     tx: Sender<ForgeBgEvent>,
     ctx: egui::Context,
 ) {
@@ -978,14 +1047,23 @@ pub fn start_batch_parallel_update(
         for (target, url) in jobs {
             let tx_c = tx.clone();
             let ctx_c = ctx.clone();
+            let cancel_c = Arc::clone(&cancel_flag);
             let handle = std::thread::spawn(move || {
+                if cancel_c.load(Ordering::SeqCst) {
+                    let _ = tx_c.send(ForgeBgEvent::BatchItemUpdate {
+                        target,
+                        state: BatchItemState::Cancelled,
+                    });
+                    ctx_c.request_repaint();
+                    return Ok(None);
+                }
                 let _ = tx_c.send(ForgeBgEvent::BatchItemUpdate {
                     target,
                     state: BatchItemState::Downloading { pct: 0 },
                 });
                 ctx_c.request_repaint();
 
-                let dl_res = download_installer_to_temp(target, &url, |pct| {
+                let dl_res = download_installer_to_temp(target, &url, Some(&cancel_c), |pct| {
                     let _ = tx_c.send(ForgeBgEvent::BatchItemUpdate {
                         target,
                         state: BatchItemState::Downloading { pct },
@@ -995,14 +1073,31 @@ pub fn start_batch_parallel_update(
 
                 match dl_res {
                     Ok(path) => {
+                        if cancel_c.load(Ordering::SeqCst) {
+                            let _ = std::fs::remove_file(&path);
+                            let _ = tx_c.send(ForgeBgEvent::BatchItemUpdate {
+                                target,
+                                state: BatchItemState::Cancelled,
+                            });
+                            ctx_c.request_repaint();
+                            return Ok(None);
+                        }
                         let _ = tx_c.send(ForgeBgEvent::BatchItemUpdate {
                             target,
                             state: BatchItemState::ReadyToInstall,
                         });
                         ctx_c.request_repaint();
-                        Ok((target, path))
+                        Ok(Some((target, path)))
                     }
                     Err(e) => {
+                        if cancel_c.load(Ordering::SeqCst) {
+                            let _ = tx_c.send(ForgeBgEvent::BatchItemUpdate {
+                                target,
+                                state: BatchItemState::Cancelled,
+                            });
+                            ctx_c.request_repaint();
+                            return Ok(None);
+                        }
                         let _ = tx_c.send(ForgeBgEvent::BatchItemUpdate {
                             target,
                             state: BatchItemState::Error(e.clone()),
@@ -1019,7 +1114,8 @@ pub fn start_batch_parallel_update(
         let mut error_count = 0usize;
         for h in handles {
             match h.join() {
-                Ok(Ok(pair)) => downloaded.push(pair),
+                Ok(Ok(Some(pair))) => downloaded.push(pair),
+                Ok(Ok(None)) => {}
                 Ok(Err(_)) => error_count += 1,
                 Err(_) => error_count += 1,
             }
@@ -1031,6 +1127,15 @@ pub fn start_batch_parallel_update(
         let mut updated_count = 0usize;
         let mut has_self_update = false;
         for (target, out_path) in downloaded {
+            if cancel_flag.load(Ordering::SeqCst) {
+                let _ = std::fs::remove_file(&out_path);
+                let _ = tx.send(ForgeBgEvent::BatchItemUpdate {
+                    target,
+                    state: BatchItemState::Cancelled,
+                });
+                ctx.request_repaint();
+                continue;
+            }
             let is_self_update = target == UpdateTarget::Forge;
             let _ = tx.send(ForgeBgEvent::BatchItemUpdate {
                 target,
@@ -1091,7 +1196,7 @@ pub fn download_and_install_async(
         });
         ctx.request_repaint();
 
-        let out_path = match download_installer_to_temp(target, &download_url, |pct| {
+        let out_path = match download_installer_to_temp(target, &download_url, None, |pct| {
             let _ = tx.send(ForgeBgEvent::InstallProgress {
                 target,
                 status: format!("İndiriliyor %{}...", pct),

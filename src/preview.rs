@@ -15,10 +15,18 @@ use crate::profile_sync::format_bytes_tr;
 
 /// ZIP içindeki XML belgeleri (`workbook.xml`, `document.xml`, `content.xml`) için üst okuma sınırı.
 const MAX_ZIP_XML_BYTES: u64 = 512 * 1024;
+/// ZIP arşivlerinde taranacak maksimum girdi sayısı (zip-bomb merkezi dizin koruması).
+const MAX_PREVIEW_ZIP_ENTRIES: usize = 4_096;
+/// Önizlemede toplanacak maksimum çalışma sayfası sayısı.
+const MAX_PREVIEW_SHEETS: usize = 256;
+/// XML etiket döngü üst sınırı (bozuk/saldırgan XML için CPU koruması).
+const MAX_PREVIEW_XML_ITER: usize = 10_000;
 /// PDF başlangıç ve son blok tarama penceresi (en fazla 2 × 256 KB).
 const MAX_PDF_WINDOW_BYTES: usize = 256 * 1024;
 /// Metin / CSV / Markdown / RTF dosyaları için üst okuma sınırı.
 const MAX_TEXT_READ_BYTES: u64 = 256 * 1024;
+/// Görsel başlık (PNG/JPG/GIF/BMP/WebP) boyut inceleme üst sınırı (tam piksel çözme YOK!).
+const MAX_IMAGE_HEADER_BYTES: u64 = 64 * 1024;
 /// Önizleme panelinde gösterilecek maksimum alıntı satır sayısı.
 const MAX_EXCERPT_LINES: usize = 8;
 /// Tek bir önizleme satırının maksimum karakter uzunluğu.
@@ -99,6 +107,13 @@ pub fn inspect_file_preview(path: &Path) -> FilePreviewInfo {
         "ods" => inspect_ods(path, size_bytes, &mut summary_badges, &mut excerpt_lines),
         "pdf" => inspect_pdf(path, size_bytes, &mut summary_badges, &mut excerpt_lines),
         "csv" | "tsv" | "txt" | "md" | "markdown" | "rtf" => inspect_text_like(
+            path,
+            &extension,
+            size_bytes,
+            &mut summary_badges,
+            &mut excerpt_lines,
+        ),
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" => inspect_image_header(
             path,
             &extension,
             size_bytes,
@@ -299,10 +314,18 @@ fn inspect_pdf(
     }
 
     let version = extract_pdf_version(&head);
+    if version.is_none() {
+        badges.push("Bozuk / Geçersiz PDF".to_string());
+        badges.push(format_bytes_tr(size_bytes));
+        if size_bytes == 0 {
+            lines.push("PDF dosyası boş (0 B).".to_string());
+        } else {
+            lines.push("Geçerli '%PDF-' başlığı bulunamadı (dosya bozuk veya desteklenmeyen biçimde).".to_string());
+        }
+        return;
+    }
     if let Some(ref ver) = version {
         badges.push(format!("PDF {}", ver));
-    } else {
-        badges.push("PDF".to_string());
     }
 
     let pages_count_hint = extract_pdf_pages_count(&head)
@@ -370,15 +393,23 @@ fn inspect_text_like(
         return;
     }
     let truncated = size_bytes > MAX_TEXT_READ_BYTES;
+    let is_utf16_le = buf.len() >= 2 && buf[0] == 0xFF && buf[1] == 0xFE;
+    let is_utf16_be = buf.len() >= 2 && buf[0] == 0xFE && buf[1] == 0xFF;
+    if !is_utf16_le && !is_utf16_be && buf.iter().take(4096).any(|&b| b == 0) {
+        badges.push("İkili İçerik".to_string());
+        badges.push(format_bytes_tr(size_bytes));
+        lines.push("İkili (binary) veri tespit edildi — metin önizlemesi güvenlik için atlandı.".to_string());
+        return;
+    }
     let decoded_owned: String;
-    let raw_text: &str = if buf.len() >= 2 && buf[0] == 0xFF && buf[1] == 0xFE {
+    let raw_text: &str = if is_utf16_le {
         let u16s: Vec<u16> = buf[2..]
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         decoded_owned = String::from_utf16_lossy(&u16s);
         &decoded_owned
-    } else if buf.len() >= 2 && buf[0] == 0xFE && buf[1] == 0xFF {
+    } else if is_utf16_be {
         let u16s: Vec<u16> = buf[2..]
             .chunks_exact(2)
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
@@ -452,6 +483,153 @@ fn inspect_text_like(
     }
 }
 
+fn inspect_image_header(
+    path: &Path,
+    ext: &str,
+    size_bytes: u64,
+    badges: &mut Vec<String>,
+    lines: &mut Vec<String>,
+) {
+    let badge = if ext == "jpeg" {
+        "JPG".to_string()
+    } else {
+        ext.to_ascii_uppercase()
+    };
+    badges.push(badge);
+
+    let Ok(file) = File::open(path) else {
+        badges.push(format_bytes_tr(size_bytes));
+        lines.push("Görsel dosyası açılamadı.".to_string());
+        return;
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_IMAGE_HEADER_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        badges.push(format_bytes_tr(size_bytes));
+        lines.push("Görsel başlığı okunamadı.".to_string());
+        return;
+    }
+
+    if let Some((w, h, fmt_name)) = parse_image_dimensions_from_header(&buf) {
+        badges.push(format!("{} × {} px", w, h));
+        badges.push(format_bytes_tr(size_bytes));
+        let mp = (w as f64 * h as f64) / 1_000_000.0;
+        lines.push(format!("Biçim: {} görsel dosyası", fmt_name));
+        if mp >= 0.1 {
+            lines.push(format!("Çözünürlük: {} × {} piksel ({:.1} MP)", w, h, mp));
+        } else {
+            lines.push(format!("Çözünürlük: {} × {} piksel", w, h));
+        }
+        lines.push("Tam çözünürlük bellek tüketmeden başlık üzerinden doğrulandı.".to_string());
+    } else {
+        badges.push(format_bytes_tr(size_bytes));
+        lines.push("Görsel boyut bilgisi başlıkta bulunamadı (bozuk veya eksik dosya).".to_string());
+    }
+}
+
+/// Tam piksel çözmesi (decompression bomb) yapmadan en fazla 64 KB başlık baytından
+/// PNG / JPEG / GIF / BMP / WebP piksel boyutlarını çıkarır.
+pub(crate) fn parse_image_dimensions_from_header(bytes: &[u8]) -> Option<(u32, u32, &'static str)> {
+    // PNG: 8-byte imza + IHDR chunk (width @ 16..20, height @ 20..24)
+    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if w > 0 && h > 0 {
+            return Some((w, h, "PNG"));
+        }
+    }
+    // GIF87a / GIF89a: width @ 6..8, height @ 8..10 (LE)
+    if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        if w > 0 && h > 0 {
+            return Some((w, h, "GIF"));
+        }
+    }
+    // BMP: "BM" + DIB header width @ 18..22, height @ 22..26 (LE i32)
+    if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
+        let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs();
+        let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+        if w > 0 && h > 0 {
+            return Some((w, h, "BMP"));
+        }
+    }
+    // WebP: RIFF....WEBP + VP8 / VP8L / VP8X
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        if &bytes[12..16] == b"VP8X" && bytes.len() >= 30 {
+            let w = 1 + (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
+            let h = 1 + (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
+            return Some((w, h, "WebP"));
+        }
+        if &bytes[12..16] == b"VP8 " && bytes.len() >= 30 && &bytes[23..26] == b"\x9d\x01\x2a" {
+            let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+            let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+            if w > 0 && h > 0 {
+                return Some((w, h, "WebP"));
+            }
+        }
+        if &bytes[12..16] == b"VP8L" && bytes.len() >= 25 && bytes[20] == 0x2F {
+            let b0 = bytes[21] as u32;
+            let b1 = bytes[22] as u32;
+            let b2 = bytes[23] as u32;
+            let b3 = bytes[24] as u32;
+            let w = 1 + (b0 | ((b1 & 0x3F) << 8));
+            let h = 1 + (((b1 & 0xC0) >> 6) | (b2 << 2) | ((b3 & 0x0F) << 10));
+            return Some((w, h, "WebP"));
+        }
+    }
+    // JPEG: SOI (FF D8) ardından SOF0..SOF3 / SOF5..SOF7 / SOF9..SOF11 / SOF13..SOF15 işaretçisi
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 4 < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 {
+                break;
+            }
+            let is_sof = matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            );
+            if is_sof && seg_len >= 7 && i + 7 <= bytes.len() {
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                if w > 0 && h > 0 {
+                    return Some((w, h, "JPEG"));
+                }
+            }
+            if i + seg_len > bytes.len() {
+                break;
+            }
+            i += seg_len;
+        }
+    }
+    None
+}
+
 fn read_zip_entry_capped(
     zip_path: &Path,
     target_name: &str,
@@ -459,6 +637,12 @@ fn read_zip_entry_capped(
 ) -> Result<(String, bool), String> {
     let file = File::open(zip_path).map_err(|e| e.to_string())?;
     let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
+    if archive.len() > MAX_PREVIEW_ZIP_ENTRIES {
+        return Err(format!(
+            "Arşiv güvenlik sınırından fazla girdi içeriyor ({}).",
+            archive.len()
+        ));
+    }
 
     let matched_idx = archive
         .file_names()
@@ -467,6 +651,9 @@ fn read_zip_entry_capped(
         .map(|(i, _)| i);
     let idx = matched_idx.ok_or_else(|| format!("Arşiv girdisi bulunamadı: {}", target_name))?;
     let entry = archive.by_index(idx).map_err(|e| e.to_string())?;
+    if entry.is_symlink() {
+        return Err("Sembolik bağlantı içeren arşiv girdisi reddedildi.".to_string());
+    }
     let mut buf = Vec::with_capacity((entry.size().min(max_bytes) as usize).saturating_add(1));
     entry
         .take(max_bytes.saturating_add(1))
@@ -482,7 +669,12 @@ fn read_zip_entry_capped(
 fn extract_xlsx_sheet_names(xml: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = xml;
+    let mut iter = 0usize;
     while let Some(lt) = rest.find('<') {
+        iter += 1;
+        if iter > MAX_PREVIEW_XML_ITER || out.len() >= MAX_PREVIEW_SHEETS {
+            break;
+        }
         rest = &rest[lt + 1..];
         let Some(gt) = rest.find('>') else {
             break;
@@ -511,7 +703,12 @@ fn extract_xlsx_sheet_names(xml: &str) -> Vec<String> {
 fn extract_ods_sheet_names(xml: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = xml;
+    let mut iter = 0usize;
     while let Some(lt) = rest.find('<') {
+        iter += 1;
+        if iter > MAX_PREVIEW_XML_ITER || out.len() >= MAX_PREVIEW_SHEETS {
+            break;
+        }
         rest = &rest[lt + 1..];
         let Some(gt) = rest.find('>') else {
             break;

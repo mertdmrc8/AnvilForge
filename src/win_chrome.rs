@@ -60,7 +60,20 @@ mod imp {
     extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> Hinstance;
         fn GetProcAddress(hmodule: Hinstance, lp_proc_name: *const u8) -> *const c_void;
+        fn CreateMutexW(
+            lp_mutex_attributes: *const c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> isize;
+        fn GetLastError() -> u32;
+        fn CloseHandle(h_object: isize) -> i32;
     }
+
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SINGLE_INSTANCE_MUTEX_NAME: &str = r"Local\AnvilForge_SingleInstance_Mutex_v1";
+    pub const ACTIVATE_INSTANCE_MSG_NAME: &str = "AnvilForge_ActivateExistingInstance";
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
 
     #[link(name = "dwmapi")]
     extern "system" {
@@ -115,6 +128,98 @@ mod imp {
             action: u32,
             p_change_filter_struct: *mut c_void,
         ) -> i32;
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> Hwnd;
+        fn RegisterWindowMessageW(lp_string: *const u16) -> u32;
+        fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> i32;
+        fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
+        fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn IsIconic(hwnd: Hwnd) -> i32;
+        fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+    }
+
+    pub struct SingleInstanceGuard {
+        handle: isize,
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if self.handle != 0 {
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+
+    struct OtherForgeSearch {
+        own_pid: u32,
+        found: Hwnd,
+    }
+
+    unsafe extern "system" fn find_other_forge_enum(hwnd: Hwnd, lparam: Lparam) -> i32 {
+        let st = &mut *(lparam as *mut OtherForgeSearch);
+        let mut wpid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut wpid);
+        if wpid != st.own_pid && GetWindow(hwnd, GW_OWNER) == 0 {
+            let len = GetWindowTextLengthW(hwnd);
+            if len > 0 {
+                let mut buf = vec![0u16; (len as usize).min(255) + 1];
+                let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                if got > 0 {
+                    let title = String::from_utf16_lossy(&buf[..got as usize]);
+                    if title.starts_with("Anvil Forge") {
+                        st.found = hwnd;
+                        return 0;
+                    }
+                }
+            }
+        }
+        1
+    }
+
+    pub fn try_acquire_single_instance(activate_if_running: bool) -> Option<SingleInstanceGuard> {
+        let wname = to_wide(SINGLE_INSTANCE_MUTEX_NAME);
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, wname.as_ptr());
+            if handle == 0 {
+                // Mutex oluşturulamazsa kullanıcıyı kilitleme, yine de başlat
+                return Some(SingleInstanceGuard { handle: 0 });
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
+                if activate_if_running {
+                    let tray_cls = to_wide("AnvilForgeTrayWndClass");
+                    let tray_hwnd = FindWindowW(tray_cls.as_ptr(), std::ptr::null());
+                    if tray_hwnd != 0 {
+                        let msg_w = to_wide(ACTIVATE_INSTANCE_MSG_NAME);
+                        let activate_msg = RegisterWindowMessageW(msg_w.as_ptr());
+                        if activate_msg != 0 {
+                            let _ = PostMessageW(tray_hwnd, activate_msg, 0, 0);
+                            return None;
+                        }
+                    }
+                    let mut search = OtherForgeSearch {
+                        own_pid: std::process::id(),
+                        found: 0,
+                    };
+                    EnumWindows(
+                        find_other_forge_enum,
+                        (&mut search as *mut OtherForgeSearch) as Lparam,
+                    );
+                    if search.found != 0 {
+                        if IsIconic(search.found) != 0 {
+                            ShowWindow(search.found, SW_RESTORE);
+                        } else {
+                            ShowWindow(search.found, SW_SHOW);
+                        }
+                        SetForegroundWindow(search.found);
+                    }
+                }
+                return None;
+            }
+            Some(SingleInstanceGuard { handle })
+        }
     }
 
     static ICON_APPLIED: AtomicBool = AtomicBool::new(false);
@@ -398,6 +503,11 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use std::path::PathBuf;
+    pub const ACTIVATE_INSTANCE_MSG_NAME: &str = "AnvilForge_ActivateExistingInstance";
+    pub struct SingleInstanceGuard;
+    pub fn try_acquire_single_instance(_activate_if_running: bool) -> Option<SingleInstanceGuard> {
+        Some(SingleInstanceGuard)
+    }
     pub fn init_aumid() {}
     pub fn ensure_icon_applied() {}
     pub fn ensure_drop_registered(_: &egui::Context) {}
@@ -405,6 +515,18 @@ mod imp {
         Vec::new()
     }
     pub fn sync_dwm_frame(_: [u8; 3], _: [u8; 3], _: [u8; 3], _: bool) {}
+}
+
+#[cfg_attr(test, allow(unused_imports))]
+pub use imp::{SingleInstanceGuard, ACTIVATE_INSTANCE_MSG_NAME};
+
+#[cfg_attr(test, allow(dead_code))]
+pub fn try_acquire_single_instance(activate_if_running: bool) -> Option<SingleInstanceGuard> {
+    if cfg!(test) {
+        None
+    } else {
+        imp::try_acquire_single_instance(activate_if_running)
+    }
 }
 
 pub fn init_app_user_model_id() {
