@@ -1240,12 +1240,25 @@ fn parse_restore_point_filename(fname: &str) -> Option<(u64, u64, String)> {
     Some((ts, seq, slug))
 }
 
+fn is_valid_restore_archive(path: &Path, size_bytes: u64) -> bool {
+    if size_bytes < 22 || size_bytes > MAX_PROFILE_TOTAL_BYTES {
+        return false;
+    }
+    let Ok(f) = File::open(path) else {
+        return false;
+    };
+    let Ok(archive) = ZipArchive::new(f) else {
+        return false;
+    };
+    !archive.is_empty()
+}
+
 /// Sistem `%LOCALAPPDATA%\AnvilForge\backups\` konumundaki geri dönüş noktalarını en yeniden eskiye listeler.
 pub fn list_restore_points() -> Vec<RestorePointEntry> {
     list_restore_points_in(&ProfileRoots::system())
 }
 
-/// Belirli `roots` altındaki otomatik geri dönüş noktalarını listeler (test edilebilir).
+/// Belirli `roots` altındaki geçerli otomatik geri dönüş noktalarını listeler (bozuk/0-bayt arşivleri atlar).
 pub fn list_restore_points_in(roots: &ProfileRoots) -> Vec<RestorePointEntry> {
     let dir = auto_backups_dir(roots);
     let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
@@ -1257,7 +1270,7 @@ pub fn list_restore_points_in(roots: &ProfileRoots) -> Vec<RestorePointEntry> {
     let Ok(rd) = fs::read_dir(&dir) else {
         return Vec::new();
     };
-    let mut scored: Vec<(u64, u64, RestorePointEntry)> = Vec::new();
+    let mut scored: Vec<(u64, u128, u64, RestorePointEntry)> = Vec::new();
     for entry in rd.flatten() {
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -1276,18 +1289,23 @@ pub fn list_restore_points_in(roots: &ProfileRoots) -> Vec<RestorePointEntry> {
         if !fname.ends_with(".anvilprofile.zip") {
             continue;
         }
-        let (ts, seq, slug) = parse_restore_point_filename(&fname).unwrap_or_else(|| {
-            let m_ts = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            (m_ts, 0, "checkpoint".to_string())
-        });
+        let size_bytes = meta.len();
+        if !is_valid_restore_archive(&path, size_bytes) {
+            continue;
+        }
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mtime_secs = (mtime_nanos / 1_000_000_000) as u64;
+        let (ts, seq, slug) = parse_restore_point_filename(&fname)
+            .unwrap_or_else(|| (mtime_secs, 0, "checkpoint".to_string()));
         let label = reason_label_for_slug(&slug).to_string();
         scored.push((
             ts,
+            mtime_nanos,
             seq,
             RestorePointEntry {
                 path,
@@ -1295,16 +1313,17 @@ pub fn list_restore_points_in(roots: &ProfileRoots) -> Vec<RestorePointEntry> {
                 reason_slug: slug,
                 reason_label_tr: label,
                 created_unix: ts,
-                size_bytes: meta.len(),
+                size_bytes,
             },
         ));
     }
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| b.2.file_name.cmp(&a.2.file_name))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.file_name.cmp(&a.3.file_name))
     });
-    scored.into_iter().map(|(_, _, e)| e).collect()
+    scored.into_iter().map(|(_, _, _, e)| e).collect()
 }
 
 /// Sistem kökleri için yeni bir geri dönüş noktası oluşturur ve en fazla `MAX_AUTO_RESTORE_POINTS` (3) adet tutar.
@@ -1347,8 +1366,36 @@ pub fn create_auto_restore_point_in(
 }
 
 pub fn prune_restore_points_in(roots: &ProfileRoots, keep: usize) -> usize {
-    let entries = list_restore_points_in(roots);
     let mut removed = 0usize;
+    let dir = auto_backups_dir(roots);
+    if let Ok(dir_meta) = fs::symlink_metadata(&dir) {
+        if !is_symlink_or_reparse_point(&dir_meta) && dir_meta.is_dir() {
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+                        continue;
+                    }
+                    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    // Bozuk veya yarım kalmış otomatik geri dönüş noktalarını temizle ki sağlam yedekleri itmesin!
+                    if fname.starts_with("anvil-checkpoint-")
+                        && fname.ends_with(".anvilprofile.zip")
+                        && !is_valid_restore_archive(&path, meta.len())
+                        && fs::remove_file(&path).is_ok()
+                    {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let entries = list_restore_points_in(roots);
     for old in entries.into_iter().skip(keep) {
         if let Ok(meta) = fs::symlink_metadata(&old.path) {
             if !is_symlink_or_reparse_point(&meta)

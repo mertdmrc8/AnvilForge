@@ -1846,7 +1846,7 @@ fn test_v170_file_preview_diagnostics_cache_clean_and_autostart() {
 
 #[test]
 fn test_v180_bridge_live_vs_previous_session_preview_and_clear() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.0");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.1");
 
     let forbidden = [
         "anvil office suite",
@@ -2034,7 +2034,7 @@ fn test_v182_round5_security_utf8_pdf_cache_and_shortcuts() {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.0");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.1");
 
     let tmp = tempfile::tempdir().unwrap();
 
@@ -2470,7 +2470,7 @@ fn test_v182_round5_security_utf8_pdf_cache_and_shortcuts() {
 
 #[test]
 fn test_v183_round6_path_key_atomic_corrupt_bak_and_encoded_url_cap() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.0");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.1");
 
     // ---------------------------------------------------------------------
     // 1. P1 #3: Windows NTFS değişmez `normalize_path_key`
@@ -2626,7 +2626,7 @@ fn test_v184_round7_transactional_restore_updater_security_and_previews() {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.0");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.1");
     let tmp = tempfile::tempdir().unwrap();
 
     // ---------------------------------------------------------------------
@@ -3121,7 +3121,7 @@ fn test_v184_round7_transactional_restore_updater_security_and_previews() {
 fn test_v190_obsidian_bento_dark_and_light_palette_icons_and_headless_ui() {
     use egui::Color32;
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.0");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.1");
 
     // 1. Exact Obsidian Bento (Dark) palette tokens
     let dark = ForgePalette::for_mode(ThemeMode::Dark);
@@ -3725,7 +3725,7 @@ fn test_v191_audit_url_traversal_junctions_install_queue_escape_and_previews() {
 
 #[test]
 fn test_v1100_all_five_features_project_pack_release_notes_backups_drop_pill_and_recents() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.0");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.1");
 
     let forbidden = [
         "anvil office suite",
@@ -4111,4 +4111,304 @@ fn test_v1100_all_five_features_project_pack_release_notes_backups_drop_pill_and
             app.active_workspace_folder = None;
         }
     }
+}
+
+#[test]
+fn test_v1101_round9_stability_audit_edge_cases() {
+    use std::io::Read;
+
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.1");
+    let tmp = tempfile::tempdir().unwrap();
+
+    // ---------------------------------------------------------------------
+    // 1. Project Starter Pack: leading dot, >200 chars, XML escaping,
+    //    partial-failure cleanup & NTFS junction guard
+    // ---------------------------------------------------------------------
+    assert!(validate_project_pack_name(".hidden").is_err());
+    assert!(validate_project_pack_name(".git").is_err());
+    assert!(validate_project_pack_name(&"A".repeat(220)).is_err());
+
+    let ws_root = tmp.path().join("r9_ws");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    let special_name = "Proje & Analiz '2026' Şubesi";
+    let pack = create_project_pack(&ws_root, special_name, false).unwrap();
+
+    // Verify OOXML ZIP integrity & XML escaping of `&` and `'`
+    {
+        let xf = std::fs::File::open(&pack.xlsx_path).unwrap();
+        let mut xzip = zip::ZipArchive::new(xf).unwrap();
+        let mut s1 = String::new();
+        xzip.by_name("xl/worksheets/sheet1.xml")
+            .unwrap()
+            .read_to_string(&mut s1)
+            .unwrap();
+        assert!(s1.contains("Proje &amp; Analiz &apos;2026&apos; Şubesi"));
+
+        let df = std::fs::File::open(&pack.docx_path).unwrap();
+        let mut dzip = zip::ZipArchive::new(df).unwrap();
+        let mut doc = String::new();
+        dzip.by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut doc)
+            .unwrap();
+        assert!(doc.contains("Proje &amp; Analiz &apos;2026&apos; Şubesi"));
+    }
+
+    // Partial-failure cleanup: blocking directory at `Rapor.docx` forces failure after `Bütçe.xlsx`
+    // -> newly created `Bütçe.xlsx` and `PDF Arşiv` must be cleaned up!
+    {
+        let fail_pack_dir = ws_root.join("KismiHata");
+        std::fs::create_dir_all(fail_pack_dir.join(PACK_DOCX_NAME)).unwrap();
+        let err = create_project_pack(&ws_root, "KismiHata", true);
+        assert!(err.is_err(), "Rapor.docx konumunda klasör varken hata dönmeli!");
+        assert!(
+            !fail_pack_dir.join(PACK_XLSX_NAME).exists(),
+            "Kısmi hata sonrası yeni oluşturulan Bütçe.xlsx geri alınmalı!"
+        );
+        assert!(
+            !fail_pack_dir.join(PACK_PDF_SUBDIR).exists(),
+            "Kısmi hata sonrası yeni oluşturulan PDF Arşiv klasörü geri alınmalı!"
+        );
+    }
+
+    // NTFS junction target rejected on Windows
+    #[cfg(windows)]
+    {
+        let outside = tmp.path().join("pack_outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let junc_root = tmp.path().join("pack_junc");
+        let st = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc_root.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(
+            create_project_pack(&junc_root, "GuvenliProje", false).is_err(),
+            "NTFS kavşağı hedefi reddedilmeli!"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // 2. Release Notes Drawer: async generation/target race + huge single-line DoS cap
+    // ---------------------------------------------------------------------
+    let huge_single_line = format!("- {}", "Ş".repeat(50_000));
+    let parsed_huge = parse_release_notes_markdown(&huge_single_line);
+    assert_eq!(parsed_huge.len(), 1);
+    if let ReleaseNoteBlock::Bullet(ref text) = parsed_huge[0] {
+        assert!(
+            text.chars().count() <= 402,
+            "Aşırı uzun tek satır 400 karakterle sınırlanmalı: {}",
+            text.chars().count()
+        );
+        assert!(text.ends_with('…'));
+    } else {
+        panic!("Bullet bekleniyordu");
+    }
+
+    let ctx = egui::Context::default();
+    let mut app = AnvilForgeApp::new(&ctx);
+    app.active_tab = NavTab::Apps;
+    app.open_release_notes_drawer(&ctx, UpdateTarget::App(AppId::AnvilGrid));
+    app.open_release_notes_drawer(&ctx, UpdateTarget::App(AppId::AnvilWrite));
+    // Simulate stale response arriving for earlier generation (0 or mismatched target)
+    app.send_test_bg_event(ForgeBgEvent::ReleaseNotesLoaded {
+        generation: 1,
+        notes: ReleaseNotesData {
+            target: UpdateTarget::App(AppId::AnvilGrid),
+            tag_name: "v9.9.9".to_string(),
+            latest_version: "9.9.9".to_string(),
+            published_at: None,
+            body_markdown: "Stale Grid".to_string(),
+            html_url: "https://github.com/mertdmrc8/AnvilGrid/releases".to_string(),
+            is_offline_fallback: false,
+        },
+    });
+    // Also send matching generation=2 but mismatched target (AnvilPress)
+    app.send_test_bg_event(ForgeBgEvent::ReleaseNotesLoaded {
+        generation: 2,
+        notes: ReleaseNotesData {
+            target: UpdateTarget::App(AppId::AnvilPress),
+            tag_name: "v1.9.9".to_string(),
+            latest_version: "1.9.9".to_string(),
+            published_at: None,
+            body_markdown: "Wrong Target".to_string(),
+            html_url: "https://github.com/mertdmrc8/AnvilPress/releases".to_string(),
+            is_offline_fallback: false,
+        },
+    });
+    run_frame(&mut app, &ctx, Vec2::new(1280.0, 800.0), vec![]);
+    assert_eq!(
+        app.release_notes_data.as_ref().map(|d| d.target),
+        Some(UpdateTarget::App(AppId::AnvilWrite)),
+        "Eski/yanlış hedefli asenkron sürüm notları mevcut çekmeceyi bozmamalı!"
+    );
+
+    // Narrow (<980) <-> Wide (>=980) transition + Esc dismissal
+    run_frame(&mut app, &ctx, Vec2::new(820.0, 540.0), vec![]);
+    assert!(app.last_release_notes_drawer_rect.is_some());
+    run_frame(&mut app, &ctx, Vec2::new(1280.0, 800.0), vec![]);
+    assert!(app.last_release_notes_drawer_rect.is_some());
+    run_frame(
+        &mut app,
+        &ctx,
+        Vec2::new(1280.0, 800.0),
+        vec![Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(!app.release_notes_open);
+
+    // ---------------------------------------------------------------------
+    // 3. Auto Restore Points: corrupt/0-byte ZIP ignored & pruned without evicting healthy backups
+    // ---------------------------------------------------------------------
+    let bk_local = tmp.path().join("r9_bk_local");
+    std::fs::create_dir_all(bk_local.join("AnvilForge")).unwrap();
+    std::fs::write(
+        bk_local.join("AnvilForge").join("settings.json"),
+        r#"{"theme":"Midnight","default_font":"Georgia"}"#,
+    )
+    .unwrap();
+    let bk_roots = ProfileRoots::new(bk_local.clone(), None);
+    let _rp1 = create_auto_restore_point_in(&bk_roots, "manual").unwrap();
+    let _rp2 = create_auto_restore_point_in(&bk_roots, "preupdate").unwrap();
+    let _rp3 = create_auto_restore_point_in(&bk_roots, "scheduled").unwrap();
+
+    // Plant a future-timestamped corrupt 0-byte & garbage checkpoint in backups/
+    let bk_dir = crate::profile_sync::auto_backups_dir(&bk_roots);
+    let corrupt_zero = bk_dir.join("anvil-checkpoint-9999999999-99-manual.anvilprofile.zip");
+    let corrupt_junk = bk_dir.join("anvil-checkpoint-9999999998-98-manual.anvilprofile.zip");
+    std::fs::write(&corrupt_zero, b"").unwrap();
+    std::fs::write(&corrupt_junk, b"NOT_A_VALID_ZIP_ARCHIVE_DATA_1234567890").unwrap();
+
+    let listed = list_restore_points_in(&bk_roots);
+    assert_eq!(
+        listed.len(),
+        3,
+        "Bozuk/0-bayt arşivler listelenmemeli ve 3 sağlam yedeği gizlememeli!"
+    );
+    assert!(listed.iter().all(|e| e.path != corrupt_zero && e.path != corrupt_junk));
+
+    let pruned = crate::profile_sync::prune_restore_points_in(&bk_roots, MAX_AUTO_RESTORE_POINTS);
+    assert_eq!(pruned, 2, "Bozuk checkpoint dosyaları temizlenmeli!");
+    assert!(!corrupt_zero.exists());
+    assert!(!corrupt_junk.exists());
+    assert_eq!(
+        list_restore_points_in(&bk_roots).len(),
+        3,
+        "Sağlam 3 yedek korunmalı!"
+    );
+
+    // In-memory UI restore via restore_from_restore_point_in
+    let mut local_custom = std::collections::HashMap::new();
+    local_custom.insert(AppId::AnvilGrid, PathBuf::from(r"C:\KeepMe\AnvilGrid.exe"));
+    app.settings.theme = ThemeMode::Light;
+    app.settings.custom_app_paths = local_custom.clone();
+    let chosen_rp = list_restore_points_in(&bk_roots).into_iter().next().unwrap();
+    app.restore_from_restore_point_in(&ctx, &chosen_rp.path, &bk_roots);
+    assert_eq!(app.settings.theme, ThemeMode::Midnight);
+    assert_eq!(app.settings.custom_app_paths, local_custom);
+    assert_eq!(app.restore_points.len(), 3);
+
+    // ---------------------------------------------------------------------
+    // 4. Smart Drop Pill: 0 items, mixed files+folders, deleted/unsupported,
+    //    uninstalled AnvilPress quick-convert, & 640x480 clamping
+    // ---------------------------------------------------------------------
+    app.drop_action_pill = None;
+    app.status_banner = None;
+    app.handle_dropped_paths(&ctx, vec![]);
+    assert!(app.drop_action_pill.is_none());
+    assert!(app.status_banner.is_none());
+
+    // Mixed folder + supported file
+    for e in &mut app.apps {
+        e.installed = None;
+    }
+    app.handle_dropped_paths(&ctx, vec![ws_root.clone(), pack.xlsx_path.clone()]);
+    assert!(app.drop_action_pill.is_none());
+    assert!(
+        app.status_banner
+            .as_ref()
+            .map(|(m, is_err)| !*is_err && m.contains("1 dosya") && m.contains("1 klasör"))
+            .unwrap_or(false),
+        "Karışık dosya+klasör bırakma net özet vermeli: {:?}",
+        app.status_banner
+    );
+
+    // Deleted file passed to launch_anvilpress_quick_convert
+    app.launch_anvilpress_quick_convert(&ctx, &tmp.path().join("silinmis_dosya.pdf"));
+    assert!(
+        app.status_banner
+            .as_ref()
+            .map(|(m, is_err)| *is_err && m.contains("Dosya bulunamadı"))
+            .unwrap_or(false)
+    );
+
+    // Existing file passed to launch_anvilpress_quick_convert when AnvilPress is NOT installed
+    app.active_tab = NavTab::Home;
+    app.launch_anvilpress_quick_convert(&ctx, &pack.docx_path);
+    assert_eq!(app.active_tab, NavTab::Apps);
+    assert!(
+        app.status_banner
+            .as_ref()
+            .map(|(m, is_err)| *is_err && m.contains("AnvilPress kurulu değil"))
+            .unwrap_or(false)
+    );
+
+    // 640x480 4-edge clamping for drop pill & project pack modal
+    app.drop_action_pill = Some(DroppedItemKind::SupportedFile {
+        path: pack.xlsx_path.clone(),
+        app: AppId::AnvilGrid,
+    });
+    run_frame(&mut app, &ctx, Vec2::new(640.0, 480.0), vec![]);
+    let dp_r = app.last_drop_pill_rect.expect("Drop pill çizilmeli!");
+    assert!(dp_r.min.x >= 0.0 && dp_r.max.x <= 642.0);
+    assert!(dp_r.min.y >= 0.0 && dp_r.max.y <= 482.0);
+    app.drop_action_pill = None;
+
+    app.open_workspace_folder(ws_root.clone());
+    app.project_pack_open = true;
+    run_frame(&mut app, &ctx, Vec2::new(640.0, 480.0), vec![]);
+    let pm_r = app
+        .last_project_pack_modal_rect
+        .expect("Proje paketi modalı 640x480'de çizilmeli!");
+    assert!(pm_r.min.x >= 0.0 && pm_r.max.x <= 642.0);
+    assert!(pm_r.min.y >= 0.0 && pm_r.max.y <= 482.0);
+    app.project_pack_open = false;
+
+    // ---------------------------------------------------------------------
+    // 5. Tray Pinned Control Chars & Ctrl+K Stale Command Pruning
+    // ---------------------------------------------------------------------
+    let nasty_tray = build_tray_pinned_menu_items(&[(
+        PathBuf::from("Rapor\tCtrl+X\n\r&Özet_Çok_Uzun_Türkçe_İsim_Şğüöçİı_2026.xlsx"),
+        AppId::AnvilGrid,
+    )]);
+    assert_eq!(nasty_tray.len(), 1);
+    assert!(
+        !nasty_tray[0].1.chars().any(char::is_control),
+        "Win32 tepsi menü etiketinde kontrol karakteri olmamalı: {:?}",
+        nasty_tray[0].1
+    );
+    assert!(nasty_tray[0].1.contains("&&"));
+
+    app.settings.recent_palette_commands = vec![
+        "file:C:\\SILINMIS\\DOSYA.XLSX".to_string(),
+        "ws:C:\\KALDIRILMIS\\KLASOR".to_string(),
+        "theme:Dark".to_string(),
+    ];
+    app.prune_stale_palette_commands();
+    assert_eq!(
+        app.settings.recent_palette_commands,
+        vec!["theme:Dark".to_string()],
+        "Silinmiş dosya ve klasör komut anahtarları temizlenmeli, geçerli komutlar korunmalı!"
+    );
 }

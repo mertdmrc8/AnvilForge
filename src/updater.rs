@@ -162,9 +162,19 @@ pub struct ReleaseNotesData {
 }
 
 /// GitHub Releases Markdown gövdesini uygulama içi yan çekmece için güvenli bloklara ayrıştırır.
+/// Aşırı uzun tek satır / dev Markdown belgelerine karşı satır ve toplam karakter üst sınırı uygular.
 pub fn parse_release_notes_markdown(md: &str) -> Vec<ReleaseNoteBlock> {
+    const MAX_BLOCKS: usize = 220;
+    const MAX_LINE_CHARS: usize = 400;
+    const MAX_TOTAL_CHARS: usize = 24_000;
+
     let mut blocks = Vec::new();
-    for raw_line in md.lines().take(220) {
+    let mut total_chars = 0usize;
+
+    for raw_line in md.lines() {
+        if blocks.len() >= MAX_BLOCKS || total_chars >= MAX_TOTAL_CHARS {
+            break;
+        }
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
@@ -173,68 +183,68 @@ pub fn parse_release_notes_markdown(md: &str) -> Vec<ReleaseNoteBlock> {
             blocks.push(ReleaseNoteBlock::Divider);
             continue;
         }
-        if let Some(rest) = line.strip_prefix("### ") {
-            let clean = strip_inline_md_markers(rest);
-            if !clean.is_empty() {
-                blocks.push(ReleaseNoteBlock::Heading {
-                    level: 3,
-                    text: clean,
-                });
-            }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("## ") {
-            let clean = strip_inline_md_markers(rest);
-            if !clean.is_empty() {
-                blocks.push(ReleaseNoteBlock::Heading {
-                    level: 2,
-                    text: clean,
-                });
-            }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("# ") {
-            let clean = strip_inline_md_markers(rest);
-            if !clean.is_empty() {
-                blocks.push(ReleaseNoteBlock::Heading {
-                    level: 1,
-                    text: clean,
-                });
-            }
-            continue;
-        }
-        if let Some(rest) = line
+        let (kind, rest): (u8, &str) = if let Some(r) = line.strip_prefix("### ") {
+            (3, r)
+        } else if let Some(r) = line.strip_prefix("## ") {
+            (2, r)
+        } else if let Some(r) = line.strip_prefix("# ") {
+            (1, r)
+        } else if let Some(r) = line
             .strip_prefix("- ")
             .or_else(|| line.strip_prefix("* "))
             .or_else(|| line.strip_prefix("• "))
         {
-            let clean = strip_inline_md_markers(rest);
-            if !clean.is_empty() {
-                blocks.push(ReleaseNoteBlock::Bullet(clean));
-            }
+            (4, r)
+        } else {
+            (0, line)
+        };
+
+        let clean = strip_inline_md_markers(rest, MAX_LINE_CHARS);
+        if clean.is_empty() {
             continue;
         }
-        let clean = strip_inline_md_markers(line);
-        if !clean.is_empty() {
-            blocks.push(ReleaseNoteBlock::Paragraph(clean));
+        total_chars = total_chars.saturating_add(clean.chars().count());
+        match kind {
+            1..=3 => blocks.push(ReleaseNoteBlock::Heading {
+                level: kind,
+                text: clean,
+            }),
+            4 => blocks.push(ReleaseNoteBlock::Bullet(clean)),
+            _ => blocks.push(ReleaseNoteBlock::Paragraph(clean)),
         }
     }
     blocks
 }
 
-fn strip_inline_md_markers(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+fn strip_inline_md_markers(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_chars.saturating_mul(2)));
+    let mut count = 0usize;
+    let mut truncated = false;
     let mut chars = s.chars().peekable();
     while let Some(ch) = chars.next() {
+        if ch.is_control() && ch != '\t' {
+            continue;
+        }
         match ch {
             '*' if chars.peek() == Some(&'*') => {
                 chars.next();
             }
             '`' => {}
-            _ => out.push(ch),
+            _ => {
+                if count >= max_chars {
+                    truncated = true;
+                    break;
+                }
+                out.push(if ch == '\t' { ' ' } else { ch });
+                count += 1;
+            }
         }
     }
-    out.trim().to_string()
+    let mut trimmed = out.trim().to_string();
+    if truncated {
+        trimmed.push('…');
+    }
+    trimmed
 }
 
 pub fn build_offline_release_notes(

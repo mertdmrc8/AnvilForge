@@ -6,6 +6,7 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -14,6 +15,7 @@ pub const PACK_XLSX_NAME: &str = "Bütçe.xlsx";
 pub const PACK_DOCX_NAME: &str = "Rapor.docx";
 pub const PACK_PDF_SUBDIR: &str = "PDF Arşiv";
 const MAX_PROJECT_NAME_CHARS: usize = 80;
+static PACK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectPackReport {
@@ -83,6 +85,9 @@ pub fn validate_project_pack_name(raw: &str) -> Result<String, String> {
     }
     if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
         return Err("Proje adı '..' veya '.' yol geçişi içeremez.".to_string());
+    }
+    if trimmed.starts_with('.') {
+        return Err("Proje adı nokta ('.') ile başlayamaz.".to_string());
     }
     if trimmed.ends_with('.') || trimmed.ends_with(' ') {
         return Err("Proje adı nokta veya boşluk ile bitemez.".to_string());
@@ -188,11 +193,33 @@ pub fn create_project_pack(
         ));
     }
 
+    let created_pack_dir = !pack_dir.exists();
+    let created_pdf_dir = !pdf_archive_dir.exists();
+    let xlsx_existed = xlsx_path.exists();
+
     fs::create_dir_all(&pdf_archive_dir)
         .map_err(|e| format!("Proje klasörleri oluşturulamadı: {}", e))?;
 
-    write_minimal_xlsx(&xlsx_path, &clean_name)?;
-    write_minimal_docx(&docx_path, &clean_name)?;
+    let cleanup_partial = |remove_xlsx: bool| {
+        if remove_xlsx && !xlsx_existed {
+            let _ = fs::remove_file(&xlsx_path);
+        }
+        if created_pdf_dir {
+            let _ = fs::remove_dir(&pdf_archive_dir);
+        }
+        if created_pack_dir {
+            let _ = fs::remove_dir(&pack_dir);
+        }
+    };
+
+    if let Err(e) = write_minimal_xlsx(&xlsx_path, &clean_name) {
+        cleanup_partial(false);
+        return Err(e);
+    }
+    if let Err(e) = write_minimal_docx(&docx_path, &clean_name) {
+        cleanup_partial(true);
+        return Err(e);
+    }
 
     Ok(ProjectPackReport {
         project_name: clean_name,
@@ -203,12 +230,83 @@ pub fn create_project_pack(
     })
 }
 
+fn replace_file_atomic(tmp: &Path, target: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::time::Duration;
+
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        const ERROR_SHARING_VIOLATION: u32 = 32;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+            fn GetLastError() -> u32;
+        }
+
+        let src: Vec<u16> = tmp
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut last_err = 0u32;
+        for attempt in 0..4 {
+            let ok = unsafe {
+                MoveFileExW(
+                    src.as_ptr(),
+                    dst.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok != 0 {
+                return Ok(());
+            }
+            last_err = unsafe { GetLastError() };
+            if (last_err == ERROR_SHARING_VIOLATION || last_err == ERROR_ACCESS_DENIED)
+                && attempt < 3
+            {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            break;
+        }
+
+        let _ = fs::remove_file(tmp);
+        Err(format!(
+            "Dosya hedefe yazılamadı ({}): salt-okunur veya kullanımda olabilir (Win32 kod: {}).",
+            target.display(),
+            last_err
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp, target).map_err(|e| {
+            let _ = fs::remove_file(tmp);
+            format!("Dosya hedefe taşınamadı ({}): {}", target.display(), e)
+        })
+    }
+}
+
 fn write_zip_entries(target: &Path, entries: &[(&str, String)]) -> Result<(), String> {
     let fname = target
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("pack");
-    let tmp = target.with_file_name(format!("{}.tmp.{}", fname, std::process::id()));
+    let seq = PACK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_file_name(format!("{}.tmp.{}.{}", fname, std::process::id(), seq));
 
     let res = (|| -> Result<(), String> {
         let f = File::create(&tmp)
@@ -235,13 +333,7 @@ fn write_zip_entries(target: &Path, entries: &[(&str, String)]) -> Result<(), St
         return Err(e);
     }
 
-    if target.exists() {
-        let _ = fs::remove_file(target);
-    }
-    fs::rename(&tmp, target).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("Dosya hedefe taşınamadı ({}): {}", target.display(), e)
-    })
+    replace_file_atomic(&tmp, target)
 }
 
 fn write_minimal_xlsx(target: &Path, project_name: &str) -> Result<(), String> {

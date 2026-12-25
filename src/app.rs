@@ -699,6 +699,7 @@ impl AnvilForgeApp {
     }
 
     pub fn open_workspace_folder(&mut self, folder: PathBuf) {
+        self.drop_action_pill = None;
         self.workspace_folder_exists = folder.is_dir();
         self.workspace_files =
             scan_supported_files_in_folder(&folder, MAX_PINNED_FOLDER_SCAN_FILES);
@@ -726,8 +727,46 @@ impl AnvilForgeApp {
         }
         self.recent_files = collect_recent_files(&self.settings);
         self.refresh_pinned_folders_index();
+        self.prune_stale_palette_commands();
         self.system_health = collect_system_health(&self.apps);
         self.sync_tray_runtime_state();
+    }
+
+    pub fn prune_stale_palette_commands(&mut self) {
+        if self.settings.recent_palette_commands.is_empty() {
+            return;
+        }
+        let valid_files: std::collections::HashSet<String> = self
+            .recent_files
+            .iter()
+            .filter(|f| f.exists)
+            .map(|f| normalize_path_key(&f.path))
+            .chain(
+                self.pinned_folder_index
+                    .iter()
+                    .map(|wf| normalize_path_key(&wf.path)),
+            )
+            .collect();
+        let valid_folders: std::collections::HashSet<String> = self
+            .settings
+            .pinned_folders
+            .iter()
+            .map(|f| normalize_path_key(f))
+            .collect();
+
+        let before = self.settings.recent_palette_commands.len();
+        self.settings.recent_palette_commands.retain(|key| {
+            if let Some(fkey) = key.strip_prefix("file:") {
+                valid_files.contains(fkey)
+            } else if let Some(wkey) = key.strip_prefix("ws:") {
+                valid_folders.contains(wkey)
+            } else {
+                true
+            }
+        });
+        if self.settings.recent_palette_commands.len() != before {
+            self.settings.save();
+        }
     }
 
     #[allow(dead_code)]
@@ -795,6 +834,20 @@ impl AnvilForgeApp {
     }
 
     pub fn launch_anvilpress_quick_convert(&mut self, ctx: &egui::Context, path: &Path) {
+        if !path.is_file() {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("dosya");
+            self.status_banner = Some((
+                format!(
+                    "Dosya bulunamadı: {} (Taşınmış veya silinmiş olabilir).",
+                    name
+                ),
+                true,
+            ));
+            return;
+        }
         let exe = self
             .app_entry(AppId::AnvilPress)
             .and_then(|a| a.installed.as_ref().map(|i| i.exe_path.clone()));
@@ -1607,7 +1660,10 @@ impl AnvilForgeApp {
                     }
                 }
                 ForgeBgEvent::ReleaseNotesLoaded { generation, notes } => {
-                    if generation == self.release_notes_generation && self.release_notes_open {
+                    if generation == self.release_notes_generation
+                        && self.release_notes_open
+                        && self.release_notes_target == Some(notes.target)
+                    {
                         self.release_notes_data = Some(notes);
                         self.release_notes_loading = false;
                     }
@@ -1684,6 +1740,7 @@ impl AnvilForgeApp {
                         self.status_banner = Some((format!("{} başlatıldı.", app.name()), false));
                     }
                     Err(err) => {
+                        self.refresh_local_state();
                         self.status_banner = Some((err, true));
                     }
                 },
@@ -2317,6 +2374,7 @@ impl AnvilForgeApp {
                         )
                         .clicked()
                         {
+                            self.drop_action_pill = None;
                             self.active_workspace_folder = None;
                             self.active_tab = tab;
                         }
@@ -7579,18 +7637,62 @@ impl AnvilForgeApp {
             return;
         }
 
-        let total_dropped = dropped.len();
-        for p in dropped.into_iter().take(5) {
-            self.open_file_routed(ctx, &p);
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut files: Vec<PathBuf> = Vec::new();
+        for p in dropped {
+            if p.is_dir() {
+                dirs.push(p);
+            } else {
+                files.push(p);
+            }
         }
-        if total_dropped > 5 {
+
+        if files.is_empty() {
+            if let Some(first_dir) = dirs.into_iter().next() {
+                self.drop_action_pill = Some(DroppedItemKind::Folder(first_dir));
+            }
+            return;
+        }
+
+        let total_files = files.len();
+        let mut opened_files = 0usize;
+        let mut skipped_files = 0usize;
+        for p in files.into_iter().take(5) {
+            if p.is_file() && route_file_to_app(&p).is_some() {
+                self.open_file_routed(ctx, &p);
+                opened_files += 1;
+            } else {
+                skipped_files += 1;
+            }
+        }
+
+        let skipped_dirs = dirs.len();
+        if opened_files == 0 && (skipped_files > 0 || skipped_dirs > 0) {
             self.status_banner = Some((
-                format!(
-                    "{} dosya bırakıldı; güvenlik için ilk 5 dosya açıldı.",
-                    total_dropped
-                ),
-                false,
+                "Bırakılan öğeler arasında açılabilir desteklenen belge bulunamadı.".to_string(),
+                true,
             ));
+        } else if total_files > 5 || skipped_dirs > 0 || skipped_files > 0 {
+            let mut notes: Vec<String> = vec![format!("{} dosya işlendi", opened_files)];
+            if total_files > 5 {
+                notes.push(format!(
+                    "güvenlik için toplam {} dosyadan ilk 5'i alındı",
+                    total_files
+                ));
+            }
+            if skipped_dirs > 0 {
+                notes.push(format!(
+                    "{} klasör atlandı (tek tek bırakarak sabitleyebilirsiniz)",
+                    skipped_dirs
+                ));
+            }
+            if skipped_files > 0 {
+                notes.push(format!(
+                    "{} desteklenmeyen/eksik dosya atlandı",
+                    skipped_files
+                ));
+            }
+            self.status_banner = Some((notes.join(" · "), false));
         }
     }
 
@@ -7707,10 +7809,13 @@ impl AnvilForgeApp {
         ui.horizontal(|ui| {
             let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
             paint_icon(ui.painter(), ic_r.shrink(1.0), Icon::ReleaseNotes, brand);
-            ui.label(
-                egui::RichText::new(format!("{} · Sürüm Notları", target.display_name()))
-                    .font(bold_font(12.8))
-                    .color(pal.text_primary),
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("{} · Sürüm Notları", target.display_name()))
+                        .font(bold_font(12.8))
+                        .color(pal.text_primary),
+                )
+                .truncate(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (cr, cresp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
@@ -7906,23 +8011,40 @@ impl AnvilForgeApp {
     }
 
     pub fn restore_from_restore_point(&mut self, ctx: &egui::Context, archive_path: &Path) {
+        self.restore_from_restore_point_in(ctx, archive_path, &ProfileRoots::system());
+    }
+
+    pub fn restore_from_restore_point_in(
+        &mut self,
+        ctx: &egui::Context,
+        archive_path: &Path,
+        roots: &ProfileRoots,
+    ) {
         let preserved = PreservedForgeLocalSettings {
             custom_app_paths: self.settings.custom_app_paths.clone(),
             start_with_windows: is_start_with_windows_enabled(),
         };
-        match import_profile_zip_with_preserved(archive_path, Some(&preserved)) {
+        match crate::profile_sync::import_profile_zip_into_with_preserved(
+            archive_path,
+            roots,
+            Some(&preserved),
+        ) {
             Ok(rep) => {
-                let mut restored = ForgeSettings::load();
+                let settings_path = roots
+                    .local_app_data
+                    .join("AnvilForge")
+                    .join("settings.json");
+                let mut restored = ForgeSettings::load_from_path(&settings_path);
                 restored.custom_app_paths = preserved.custom_app_paths;
                 restored.start_with_windows = preserved.start_with_windows;
                 self.settings = restored;
+                self.drop_action_pill = None;
+                self.project_pack_open = false;
                 apply_forge_theme(ctx, self.settings.theme);
                 self.applied_theme = Some(self.settings.theme);
                 self.sync_tray_handle(ctx);
                 self.refresh_local_state();
-                if !cfg!(test) {
-                    self.restore_points = list_restore_points();
-                }
+                self.restore_points = crate::profile_sync::list_restore_points_in(roots);
                 let msg = format!(
                     "Geri dönüş noktasından yüklendi · {} uygulama · {} dosya",
                     rep.apps_included.len(),
@@ -7962,8 +8084,12 @@ impl AnvilForgeApp {
                 }
             });
 
-        let modal_w = (screen.width() - 40.0).clamp(320.0, 480.0);
-        let modal_pos = Pos2::new((screen.center().x - modal_w * 0.5).max(16.0), 82.0);
+        let modal_w = (screen.width() - 32.0).clamp(280.0, 480.0);
+        let modal_x = (screen.center().x - modal_w * 0.5)
+            .clamp(screen.min.x + 12.0, (screen.max.x - modal_w - 12.0).max(screen.min.x + 12.0));
+        let modal_y = (screen.min.y + 82.0)
+            .clamp(screen.min.y + 16.0, (screen.max.y - 310.0).max(screen.min.y + 16.0));
+        let modal_pos = Pos2::new(modal_x, modal_y);
         let area_resp = egui::Area::new(Id::new("anvilforge_pack_modal"))
             .order(Order::Foreground)
             .fixed_pos(modal_pos)
@@ -8167,11 +8293,12 @@ impl AnvilForgeApp {
                 }
             });
 
-        let pill_w = (screen.width() - 36.0).clamp(300.0, 500.0);
-        let pill_pos = Pos2::new(
-            (screen.center().x - pill_w * 0.5).max(16.0),
-            (screen.center().y - 78.0).max(52.0),
-        );
+        let pill_w = (screen.width() - 32.0).clamp(260.0, 500.0);
+        let pill_x = (screen.center().x - pill_w * 0.5)
+            .clamp(screen.min.x + 12.0, (screen.max.x - pill_w - 12.0).max(screen.min.x + 12.0));
+        let pill_y = (screen.center().y - 84.0)
+            .clamp(screen.min.y + 44.0, (screen.max.y - 190.0).max(screen.min.y + 44.0));
+        let pill_pos = Pos2::new(pill_x, pill_y);
 
         let area_resp = egui::Area::new(Id::new("anvilforge_drop_action_pill"))
             .order(Order::Foreground)

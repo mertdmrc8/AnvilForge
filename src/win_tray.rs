@@ -33,13 +33,24 @@ pub fn build_tray_pinned_menu_items(
             let raw_name = path
                 .file_name()
                 .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
                 .unwrap_or("Dosya");
-            let clean_name = if raw_name.chars().count() > 32 {
-                let cut: String = raw_name.chars().take(31).collect();
+            // Win32 menü metninde NUL, sekme (\t hızlandırıcı ayracı) ve kontrol karakterlerini temizle
+            let sanitized: String = raw_name
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .to_string();
+            let safe_name = if sanitized.is_empty() {
+                "Dosya".to_string()
+            } else {
+                sanitized
+            };
+            let clean_name = if safe_name.chars().count() > 32 {
+                let cut: String = safe_name.chars().take(31).collect();
                 format!("{}…", cut)
             } else {
-                raw_name.to_string()
+                safe_name
             };
             // Win32 menü kısayol çakışmasını önlemek için `&` karakterini kaçır
             let escaped_name = clean_name.replace('&', "&&");
