@@ -302,6 +302,18 @@ fn collect_dir_files(
     }
 }
 
+/// Profil dışa aktarımı için süreç-içi benzersiz geçici dosya yolu üretir
+/// (`AtomicU64` sayacı + `with_file_name`: eşzamanlı dışa aktarım ve uzantısız yollarda çakışma olmaz).
+pub(crate) fn profile_export_temp_path(zip_path: &Path) -> PathBuf {
+    let base_name = zip_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("anvil-profil.anvilprofile.zip");
+    let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    zip_path.with_file_name(format!("{}.tmp.{}.{}", base_name, std::process::id(), seq))
+}
+
 /// Sistem `%LOCALAPPDATA%` ve `%APPDATA%` klasörlerindeki tüm Anvil profillerini `.anvilprofile.zip` olarak dışa aktarır.
 pub fn export_profile_zip(zip_path: &Path) -> Result<ProfileSyncReport, String> {
     export_profile_zip_from(zip_path, &ProfileRoots::system())
@@ -387,7 +399,7 @@ pub fn export_profile_zip_from(
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| format!("Manifest JSON oluşturulamadı: {}", e))?;
 
-    let tmp_path = zip_path.with_extension(format!("zip.tmp.{}", std::process::id()));
+    let tmp_path = profile_export_temp_path(zip_path);
     let write_res = (|| -> Result<(), String> {
         let out_file = File::create(&tmp_path)
             .map_err(|e| format!("Arşiv dosyası oluşturulamadı: {}", e))?;
@@ -439,7 +451,7 @@ pub fn export_profile_zip_from(
 }
 
 fn is_windows_reserved_device_name(segment: &str) -> bool {
-    let base = segment.split('.').next().unwrap_or(segment);
+    let base = segment.split('.').next().unwrap_or(segment).trim_end();
     let upper = base.to_ascii_uppercase();
     matches!(
         upper.as_str(),
@@ -447,6 +459,9 @@ fn is_windows_reserved_device_name(segment: &str) -> bool {
             | "PRN"
             | "AUX"
             | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM0"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -456,6 +471,7 @@ fn is_windows_reserved_device_name(segment: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "LPT0"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -551,10 +567,46 @@ fn write_temp_file_synced(tmp: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn replace_file_atomic(tmp: &Path, target: &Path) -> Result<(), String> {
+#[cfg(windows)]
+fn to_win32_wide_path(path: &Path) -> Vec<u16> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    let raw = path.to_string_lossy();
+    let owned: String;
+    let effective: &OsStr = if raw.starts_with(r"\\?\") {
+        path.as_os_str()
+    } else if raw.chars().count() >= 240 {
+        let norm = raw.replace('/', "\\");
+        if let Some(rest) = norm.strip_prefix(r"\\") {
+            owned = format!(r"\\?\UNC\{}", rest);
+            OsStr::new(&owned)
+        } else if norm.len() >= 3
+            && norm.as_bytes()[0].is_ascii_alphabetic()
+            && norm.as_bytes()[1] == b':'
+            && norm.as_bytes()[2] == b'\\'
+        {
+            owned = format!(r"\\?\{}", norm);
+            OsStr::new(&owned)
+        } else {
+            path.as_os_str()
+        }
+    } else {
+        path.as_os_str()
+    };
+    effective
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+pub(crate) fn replace_file_atomic_impl(
+    src: &Path,
+    target: &Path,
+    remove_src_on_err: bool,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         use std::time::Duration;
 
         const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
@@ -572,23 +624,16 @@ fn replace_file_atomic(tmp: &Path, target: &Path) -> Result<(), String> {
             fn GetLastError() -> u32;
         }
 
-        let src: Vec<u16> = tmp
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dst: Vec<u16> = target
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let src_w = to_win32_wide_path(src);
+        let dst_w = to_win32_wide_path(target);
+        const BACKOFF_MS: [u64; 3] = [25, 50, 75];
 
         let mut last_err = 0u32;
         for attempt in 0..4 {
             let ok = unsafe {
                 MoveFileExW(
-                    src.as_ptr(),
-                    dst.as_ptr(),
+                    src_w.as_ptr(),
+                    dst_w.as_ptr(),
                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
                 )
             };
@@ -597,24 +642,46 @@ fn replace_file_atomic(tmp: &Path, target: &Path) -> Result<(), String> {
             }
             last_err = unsafe { GetLastError() };
             if (last_err == ERROR_SHARING_VIOLATION || last_err == ERROR_ACCESS_DENIED)
-                && attempt < 3
+                && attempt < BACKOFF_MS.len()
             {
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
                 continue;
             }
             break;
         }
 
-        let _ = fs::remove_file(tmp);
+        if remove_src_on_err {
+            let _ = fs::remove_file(src);
+        }
         Err(format!("Win32 MoveFileExW hata kodu: {}", last_err))
     }
     #[cfg(not(windows))]
     {
-        fs::rename(tmp, target).map_err(|e| {
-            let _ = fs::remove_file(tmp);
+        fs::rename(src, target).map_err(|e| {
+            if remove_src_on_err {
+                let _ = fs::remove_file(src);
+            }
             e.to_string()
         })
     }
+}
+
+fn replace_file_atomic(tmp: &Path, target: &Path) -> Result<(), String> {
+    replace_file_atomic_impl(tmp, target, true)
+}
+
+pub(crate) fn restore_backup_atomic(bak: &Path, target: &Path) -> Result<(), String> {
+    if replace_file_atomic_impl(bak, target, false).is_ok() {
+        return Ok(());
+    }
+    fs::copy(bak, target)
+        .map_err(|e| format!("Yedek geri kopyalanamadı ({}): {}", target.display(), e))?;
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(target) {
+        f.sync_all()
+            .map_err(|e| format!("Geri yüklenen dosya diske eşitlenemedi: {}", e))?;
+    }
+    let _ = fs::remove_file(bak);
+    Ok(())
 }
 
 fn is_forge_settings_entry(app_id: &str, rel_path: &Path) -> bool {
@@ -724,10 +791,7 @@ fn rollback_stage3(applied: Vec<RollbackEntry>, created_dirs: Vec<PathBuf>) {
     for entry in applied.into_iter().rev() {
         match entry {
             RollbackEntry::RestoreFromBackup { target, backup } => {
-                if replace_file_atomic(&backup, &target).is_err() {
-                    let _ = fs::copy(&backup, &target);
-                    let _ = fs::remove_file(&backup);
-                }
+                let _ = restore_backup_atomic(&backup, &target);
             }
             RollbackEntry::RemoveCreatedFile { target } => {
                 let _ = fs::remove_file(&target);

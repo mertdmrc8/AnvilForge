@@ -168,7 +168,7 @@ mod imp {
                 let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
                 if got > 0 {
                     let title = String::from_utf16_lossy(&buf[..got as usize]);
-                    if title.starts_with("Anvil Forge") {
+                    if title.starts_with("AnvilForge") || title.starts_with("Anvil Forge") {
                         st.found = hwnd;
                         return 0;
                     }
@@ -194,8 +194,9 @@ mod imp {
                     if tray_hwnd != 0 {
                         let msg_w = to_wide(ACTIVATE_INSTANCE_MSG_NAME);
                         let activate_msg = RegisterWindowMessageW(msg_w.as_ptr());
-                        if activate_msg != 0 {
-                            let _ = PostMessageW(tray_hwnd, activate_msg, 0, 0);
+                        if activate_msg != 0
+                            && PostMessageW(tray_hwnd, activate_msg, 0, 0) != 0
+                        {
                             return None;
                         }
                     }

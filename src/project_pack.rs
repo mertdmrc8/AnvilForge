@@ -42,7 +42,7 @@ fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
 }
 
 fn is_windows_reserved_name(name: &str) -> bool {
-    let base = name.split('.').next().unwrap_or(name);
+    let base = name.split('.').next().unwrap_or(name).trim_end();
     let upper = base.to_ascii_uppercase();
     matches!(
         upper.as_str(),
@@ -50,6 +50,9 @@ fn is_windows_reserved_name(name: &str) -> bool {
             | "PRN"
             | "AUX"
             | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM0"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -59,6 +62,7 @@ fn is_windows_reserved_name(name: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "LPT0"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -197,13 +201,23 @@ pub fn create_project_pack(
     let created_pdf_dir = !pdf_archive_dir.exists();
     let xlsx_existed = xlsx_path.exists();
 
+    if xlsx_path.exists() && !xlsx_path.is_file() {
+        return Err(format!(
+            "'{}' konumunda dosya yerine bir klasör bulunuyor.",
+            xlsx_path.display()
+        ));
+    }
+    if docx_path.exists() && !docx_path.is_file() {
+        return Err(format!(
+            "'{}' konumunda dosya yerine bir klasör bulunuyor.",
+            docx_path.display()
+        ));
+    }
+
     fs::create_dir_all(&pdf_archive_dir)
         .map_err(|e| format!("Proje klasörleri oluşturulamadı: {}", e))?;
 
-    let cleanup_partial = |remove_xlsx: bool| {
-        if remove_xlsx && !xlsx_existed {
-            let _ = fs::remove_file(&xlsx_path);
-        }
+    let cleanup_dirs = || {
         if created_pdf_dir {
             let _ = fs::remove_dir(&pdf_archive_dir);
         }
@@ -212,13 +226,66 @@ pub fn create_project_pack(
         }
     };
 
-    if let Err(e) = write_minimal_xlsx(&xlsx_path, &clean_name) {
-        cleanup_partial(false);
+    // 1. Aşama: Önce HER İKİ dosyayı da geçici (.tmp) dosyalara eksiksiz yaz ve diske eşitle.
+    let xlsx_tmp = stage_minimal_xlsx(&xlsx_path, &clean_name).map_err(|e| {
+        cleanup_dirs();
+        e
+    })?;
+    let docx_tmp = match stage_minimal_docx(&docx_path, &clean_name) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = fs::remove_file(&xlsx_tmp);
+            cleanup_dirs();
+            return Err(e);
+        }
+    };
+
+    // 2. Aşama: Mevcut `Bütçe.xlsx` üzerine yazılacaksa atomik değişimden önce kardeş `.bak` yedeğini al.
+    let xlsx_bak: Option<PathBuf> = if xlsx_existed {
+        let seq = PACK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let bak = xlsx_path.with_file_name(format!(
+            "{}.pack.bak.{}.{}",
+            PACK_XLSX_NAME,
+            std::process::id(),
+            seq
+        ));
+        if let Err(e) = fs::copy(&xlsx_path, &bak) {
+            let _ = fs::remove_file(&bak);
+            let _ = fs::remove_file(&xlsx_tmp);
+            let _ = fs::remove_file(&docx_tmp);
+            cleanup_dirs();
+            return Err(format!(
+                "Mevcut {} dosyası yedeklenemedi: {}",
+                PACK_XLSX_NAME, e
+            ));
+        }
+        Some(bak)
+    } else {
+        None
+    };
+
+    // 3. Aşama: Atomik yer değiştirme; ikinci dosya başarısız olursa birinciyi eski haline geri al!
+    if let Err(e) = replace_file_atomic(&xlsx_tmp, &xlsx_path) {
+        if let Some(ref bak) = xlsx_bak {
+            let _ = fs::remove_file(bak);
+        }
+        let _ = fs::remove_file(&docx_tmp);
+        cleanup_dirs();
         return Err(e);
     }
-    if let Err(e) = write_minimal_docx(&docx_path, &clean_name) {
-        cleanup_partial(true);
+
+    if let Err(e) = replace_file_atomic(&docx_tmp, &docx_path) {
+        if let Some(ref bak) = xlsx_bak {
+            let _ = restore_backup_atomic(bak, &xlsx_path);
+        } else {
+            let _ = fs::remove_file(&xlsx_path);
+        }
+        cleanup_dirs();
         return Err(e);
+    }
+
+    if let Some(ref bak) = xlsx_bak {
+        let _ = fs::remove_file(bak);
     }
 
     Ok(ProjectPackReport {
@@ -230,10 +297,46 @@ pub fn create_project_pack(
     })
 }
 
-fn replace_file_atomic(tmp: &Path, target: &Path) -> Result<(), String> {
+#[cfg(windows)]
+fn to_win32_wide_path(path: &Path) -> Vec<u16> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    let raw = path.to_string_lossy();
+    let owned: String;
+    let effective: &OsStr = if raw.starts_with(r"\\?\") {
+        path.as_os_str()
+    } else if raw.chars().count() >= 240 {
+        let norm = raw.replace('/', "\\");
+        if let Some(rest) = norm.strip_prefix(r"\\") {
+            owned = format!(r"\\?\UNC\{}", rest);
+            OsStr::new(&owned)
+        } else if norm.len() >= 3
+            && norm.as_bytes()[0].is_ascii_alphabetic()
+            && norm.as_bytes()[1] == b':'
+            && norm.as_bytes()[2] == b'\\'
+        {
+            owned = format!(r"\\?\{}", norm);
+            OsStr::new(&owned)
+        } else {
+            path.as_os_str()
+        }
+    } else {
+        path.as_os_str()
+    };
+    effective
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+pub(crate) fn replace_file_atomic_impl(
+    src: &Path,
+    target: &Path,
+    remove_src_on_err: bool,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         use std::time::Duration;
 
         const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
@@ -251,23 +354,16 @@ fn replace_file_atomic(tmp: &Path, target: &Path) -> Result<(), String> {
             fn GetLastError() -> u32;
         }
 
-        let src: Vec<u16> = tmp
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dst: Vec<u16> = target
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let src_w = to_win32_wide_path(src);
+        let dst_w = to_win32_wide_path(target);
+        const BACKOFF_MS: [u64; 3] = [25, 50, 75];
 
         let mut last_err = 0u32;
         for attempt in 0..4 {
             let ok = unsafe {
                 MoveFileExW(
-                    src.as_ptr(),
-                    dst.as_ptr(),
+                    src_w.as_ptr(),
+                    dst_w.as_ptr(),
                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
                 )
             };
@@ -276,15 +372,17 @@ fn replace_file_atomic(tmp: &Path, target: &Path) -> Result<(), String> {
             }
             last_err = unsafe { GetLastError() };
             if (last_err == ERROR_SHARING_VIOLATION || last_err == ERROR_ACCESS_DENIED)
-                && attempt < 3
+                && attempt < BACKOFF_MS.len()
             {
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
                 continue;
             }
             break;
         }
 
-        let _ = fs::remove_file(tmp);
+        if remove_src_on_err {
+            let _ = fs::remove_file(src);
+        }
         Err(format!(
             "Dosya hedefe yazılamadı ({}): salt-okunur veya kullanımda olabilir (Win32 kod: {}).",
             target.display(),
@@ -293,14 +391,36 @@ fn replace_file_atomic(tmp: &Path, target: &Path) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        fs::rename(tmp, target).map_err(|e| {
-            let _ = fs::remove_file(tmp);
+        fs::rename(src, target).map_err(|e| {
+            if remove_src_on_err {
+                let _ = fs::remove_file(src);
+            }
             format!("Dosya hedefe taşınamadı ({}): {}", target.display(), e)
         })
     }
 }
 
-fn write_zip_entries(target: &Path, entries: &[(&str, String)]) -> Result<(), String> {
+fn replace_file_atomic(tmp: &Path, target: &Path) -> Result<(), String> {
+    replace_file_atomic_impl(tmp, target, true)
+}
+
+/// Geri alma sırasında `.bak` yedeğini asla hata yolunda silmeden hedefe geri yükler;
+/// atomik taşıma başarısız olursa `fs::copy` + `sync_all` başarılı olana dek `.bak` dosyasını korur.
+pub(crate) fn restore_backup_atomic(bak: &Path, target: &Path) -> Result<(), String> {
+    if replace_file_atomic_impl(bak, target, false).is_ok() {
+        return Ok(());
+    }
+    fs::copy(bak, target)
+        .map_err(|e| format!("Yedek geri kopyalanamadı ({}): {}", target.display(), e))?;
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(target) {
+        f.sync_all()
+            .map_err(|e| format!("Geri yüklenen dosya diske eşitlenemedi: {}", e))?;
+    }
+    let _ = fs::remove_file(bak);
+    Ok(())
+}
+
+fn stage_zip_entries(target: &Path, entries: &[(&str, String)]) -> Result<PathBuf, String> {
     let fname = target
         .file_name()
         .and_then(|s| s.to_str())
@@ -333,10 +453,10 @@ fn write_zip_entries(target: &Path, entries: &[(&str, String)]) -> Result<(), St
         return Err(e);
     }
 
-    replace_file_atomic(&tmp, target)
+    Ok(tmp)
 }
 
-fn write_minimal_xlsx(target: &Path, project_name: &str) -> Result<(), String> {
+fn stage_minimal_xlsx(target: &Path, project_name: &str) -> Result<PathBuf, String> {
     let title_xml = escape_xml_text(&format!("{} — Bütçe Planı", project_name));
 
     let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -425,7 +545,7 @@ fn write_minimal_xlsx(target: &Path, project_name: &str) -> Result<(), String> {
 </worksheet>"#
         .to_string();
 
-    write_zip_entries(
+    stage_zip_entries(
         target,
         &[
             ("[Content_Types].xml", content_types),
@@ -439,10 +559,10 @@ fn write_minimal_xlsx(target: &Path, project_name: &str) -> Result<(), String> {
     )
 }
 
-fn write_minimal_docx(target: &Path, project_name: &str) -> Result<(), String> {
+fn stage_minimal_docx(target: &Path, project_name: &str) -> Result<PathBuf, String> {
     let safe_title = escape_xml_text(&format!("{} — Proje Raporu", project_name));
     let safe_intro = escape_xml_text(&format!(
-        "Bu belge Anvil Forge proje paketi kapsamında '{}' için oluşturulmuştur.",
+        "Bu belge AnvilForge proje paketi kapsamında '{}' için oluşturulmuştur.",
         project_name
     ));
 
@@ -492,7 +612,7 @@ fn write_minimal_docx(target: &Path, project_name: &str) -> Result<(), String> {
         safe_title, safe_intro
     );
 
-    write_zip_entries(
+    stage_zip_entries(
         target,
         &[
             ("[Content_Types].xml", content_types),

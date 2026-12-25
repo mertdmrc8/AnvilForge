@@ -45,6 +45,19 @@ pub struct FilePreviewInfo {
     pub excerpt_lines: Vec<String>,
 }
 
+/// Sürükle-bırak ve önizleme çekmecesinde başlık-tabanlı çözünürlük önizlemesi desteklenen görsel uzantıları.
+pub fn is_previewable_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp"
+            )
+        })
+        .unwrap_or(false)
+}
+
 /// Dosyayı düşük RAM ile inceler ve tür bazlı rozetler + ilk satır alıntılarını döndürür.
 pub fn inspect_file_preview(path: &Path) -> FilePreviewInfo {
     let file_name = path
@@ -549,12 +562,21 @@ pub(crate) fn parse_image_dimensions_from_header(bytes: &[u8]) -> Option<(u32, u
             return Some((w, h, "GIF"));
         }
     }
-    // BMP: "BM" + DIB header width @ 18..22, height @ 22..26 (LE i32)
-    if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
-        let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs();
-        let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
-        if w > 0 && h > 0 {
-            return Some((w, h, "BMP"));
+    // BMP: "BM" + DIB başlık boyutu (12 = OS/2 BITMAPCOREHEADER 16-bit u16; >=40 = BITMAPINFOHEADER 32-bit i32)
+    if bytes.len() >= 22 && &bytes[0..2] == b"BM" {
+        let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+        if dib_size == 12 {
+            let w = u16::from_le_bytes([bytes[18], bytes[19]]) as u32;
+            let h = u16::from_le_bytes([bytes[20], bytes[21]]) as u32;
+            if w > 0 && h > 0 {
+                return Some((w, h, "BMP"));
+            }
+        } else if dib_size >= 40 && bytes.len() >= 26 {
+            let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs();
+            let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+            if w > 0 && h > 0 {
+                return Some((w, h, "BMP"));
+            }
         }
     }
     // WebP: RIFF....WEBP + VP8 / VP8L / VP8X

@@ -29,11 +29,11 @@ impl ThemeMode {
 
     pub fn label_tr(self) -> &'static str {
         match self {
-            Self::Dark => "Koyu (Obsidian Bento)",
+            Self::Dark => "Koyu",
             Self::DarkGray => "Koyu Gri",
-            Self::Light => "Açık (Alabaster Bento)",
-            Self::White => "Beyaz (Minimal)",
-            Self::Midnight => "Gece Mavisi",
+            Self::Light => "Açık",
+            Self::White => "Beyaz",
+            Self::Midnight => "Renkli (Gece Mavisi)",
         }
     }
 
@@ -43,7 +43,7 @@ impl ThemeMode {
             Self::DarkGray => "Koyu Gri — göz yormayan nötr grafit Bento yüzeyler",
             Self::Light => "Aydınlık alabaster tuval, net beyaz kartlar ve kor turuncusu vurgular",
             Self::White => "Beyaz — ultra sade ve minimalist açık Bento tema",
-            Self::Midnight => "Derin lacivert-slate Bento yüzeyler ve kor kehribar vurgular",
+            Self::Midnight => "Renkli — derin lacivert-slate Bento yüzeyler ve kor kehribar vurgular",
         }
     }
 
@@ -53,7 +53,7 @@ impl ThemeMode {
             Self::DarkGray => "Koyu Gri",
             Self::Light => "Açık",
             Self::White => "Beyaz",
-            Self::Midnight => "Gece",
+            Self::Midnight => "Renkli",
         }
     }
 
@@ -347,23 +347,43 @@ impl ForgePalette {
     }
 }
 
-/// Dolgu renginin göreli parlaklığına göre en yüksek kontrastlı ön plan rengini seçer
-/// (ör. koyu mod `#F59E0B` kehribar veya `#10B981` zümrüt üzerinde `#0E1117` koyu mürekkep,
-/// koyu mavi/mor/turuncu üzerinde net beyaz).
-pub fn readable_on(bg: Color32) -> Color32 {
-    let lin = |c: u8| {
-        let s = c as f32 / 255.0;
+fn relative_luminance(c: Color32) -> f32 {
+    let lin = |v: u8| {
+        let s = v as f32 / 255.0;
         if s <= 0.03928 {
             s / 12.92
         } else {
             ((s + 0.055) / 1.055).powf(2.4)
         }
     };
-    let lum = 0.2126 * lin(bg.r()) + 0.7152 * lin(bg.g()) + 0.0722 * lin(bg.b());
-    if lum > 0.34 {
-        Color32::from_rgb(14, 17, 23)
-    } else {
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// İki sRGB rengi arasındaki WCAG 2.1 kontrast oranını (`1.0..=21.0`) hesaplar.
+pub fn wcag_contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Dolgu rengi üzerinde WCAG 2.1 AA (`>= 4.5:1`) kontrastını tüm renk uzayında matematiksel
+/// olarak garanti eden en yüksek kontrastlı ön plan rengini seçer (`#0E1117` koyu mürekkep,
+/// `#000000` derin siyah veya `#FFFFFF` net beyaz).
+pub fn readable_on(bg: Color32) -> Color32 {
+    const DARK_INK: Color32 = Color32::from_rgb(14, 17, 23);
+    let c_white = wcag_contrast_ratio(bg, Color32::WHITE);
+    let c_dark = wcag_contrast_ratio(bg, DARK_INK);
+    if c_dark >= c_white {
+        if c_dark >= 4.5 {
+            DARK_INK
+        } else {
+            Color32::BLACK
+        }
+    } else if c_white >= 4.5 {
         Color32::WHITE
+    } else {
+        Color32::BLACK
     }
 }
 
@@ -430,6 +450,8 @@ pub fn apply_forge_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
     visuals.widgets.open.corner_radius = CornerRadius::same(8);
 
+    visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
+
     style.visuals = visuals;
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
@@ -465,17 +487,28 @@ pub fn fluent_primary_btn_colored(
         let b = (bg.b() as f32 * 0.30 + sb * 0.70).round().clamp(0.0, 255.0) as u8;
         Color32::from_rgb(r, g, b)
     } else if resp.is_pointer_button_down_on() {
+        let factor = if fg_base == Color32::WHITE { 0.82 } else { 0.94 };
         Color32::from_rgb(
-            (bg.r() as f32 * 0.88).round().clamp(0.0, 255.0) as u8,
-            (bg.g() as f32 * 0.88).round().clamp(0.0, 255.0) as u8,
-            (bg.b() as f32 * 0.88).round().clamp(0.0, 255.0) as u8,
+            (bg.r() as f32 * factor).round().clamp(0.0, 255.0) as u8,
+            (bg.g() as f32 * factor).round().clamp(0.0, 255.0) as u8,
+            (bg.b() as f32 * factor).round().clamp(0.0, 255.0) as u8,
         )
     } else if resp.hovered() {
-        Color32::from_rgb(
-            bg.r().saturating_add(14),
-            bg.g().saturating_add(14),
-            bg.b().saturating_add(14),
-        )
+        // Beyaz metinli koyu düğmelerde hover tonunu koyulaştır, koyu mürekkepli parlak düğmelerde
+        // hafifçe aydınlat — her iki yönde de WCAG AA (>= 4.5:1) kontrastı artar!
+        if fg_base == Color32::WHITE {
+            Color32::from_rgb(
+                (bg.r() as f32 * 0.88).round().clamp(0.0, 255.0) as u8,
+                (bg.g() as f32 * 0.88).round().clamp(0.0, 255.0) as u8,
+                (bg.b() as f32 * 0.88).round().clamp(0.0, 255.0) as u8,
+            )
+        } else {
+            Color32::from_rgb(
+                bg.r().saturating_add(14),
+                bg.g().saturating_add(14),
+                bg.b().saturating_add(14),
+            )
+        }
     } else {
         bg
     };
@@ -486,7 +519,7 @@ pub fn fluent_primary_btn_colored(
             Color32::from_rgb(51, 65, 85)
         }
     } else {
-        fg_base
+        readable_on(fill)
     };
     ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
     ui.painter()

@@ -14,8 +14,8 @@ use crate::catalog::{
     validate_external_url, AppId, InstalledInfo, QuickTemplate,
 };
 use crate::default_apps::{
-    default_app_registry_entries, default_extensions_for_app, normalize_registry_exe_path,
-    prog_id_for_ext, register_app_as_default,
+    canonical_prog_id, default_app_registry_entries, default_extensions_for_app,
+    normalize_registry_exe_path, prog_id_for_ext, register_app_as_default,
 };
 use crate::diagnostics::{
     clean_cache_in, compute_app_footprints_with_forge, default_cleanable_targets,
@@ -47,15 +47,19 @@ use crate::recent::{
     scan_supported_files_in_folder, scan_supported_files_in_folder_with_caps, RecentFileEntry,
     RecentFilter, WorkspaceFileEntry, MAX_PINNED_FOLDER_SCAN_FILES,
 };
-use crate::settings::{patch_theme_in_json_file, ForgeSettings};
-use crate::theme::{ForgePalette, ThemeMode};
+use crate::settings::{
+    patch_theme_in_json_file, sync_theme_to_installed_apps_in, ForgeSettings,
+};
+use crate::theme::{apply_forge_theme, readable_on, wcag_contrast_ratio, ForgePalette, ThemeMode};
 use crate::updater::{
     build_offline_release_notes, cleanup_stale_installers_in, parse_release_notes_markdown,
     stream_verified_installer_to_file, stream_verified_installer_to_file_cancellable,
     validate_github_api_release_url, validate_installer_download_url, validate_release_page_url,
     BatchItemState, ForgeBgEvent, ReleaseNoteBlock, ReleaseNotesData, UpdateTarget,
 };
-use crate::win_tray::{build_tray_pinned_menu_items, CMD_PINNED_BASE, MAX_TRAY_PINNED_FILES};
+use crate::win_tray::{
+    build_tray_pinned_menu_items, TrayCommand, CMD_PINNED_BASE, MAX_TRAY_PINNED_FILES,
+};
 
 fn run_frame(app: &mut AnvilForgeApp, ctx: &egui::Context, size: Vec2, events: Vec<Event>) {
     let input = RawInput {
@@ -1847,7 +1851,7 @@ fn test_v170_file_preview_diagnostics_cache_clean_and_autostart() {
 
 #[test]
 fn test_v180_bridge_live_vs_previous_session_preview_and_clear() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.2");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.3");
 
     let forbidden = [
         "anvil office suite",
@@ -2035,7 +2039,7 @@ fn test_v182_round5_security_utf8_pdf_cache_and_shortcuts() {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.2");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.3");
 
     let tmp = tempfile::tempdir().unwrap();
 
@@ -2471,7 +2475,7 @@ fn test_v182_round5_security_utf8_pdf_cache_and_shortcuts() {
 
 #[test]
 fn test_v183_round6_path_key_atomic_corrupt_bak_and_encoded_url_cap() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.2");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.3");
 
     // ---------------------------------------------------------------------
     // 1. P1 #3: Windows NTFS değişmez `normalize_path_key`
@@ -2627,7 +2631,7 @@ fn test_v184_round7_transactional_restore_updater_security_and_previews() {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.2");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.3");
     let tmp = tempfile::tempdir().unwrap();
 
     // ---------------------------------------------------------------------
@@ -3122,7 +3126,7 @@ fn test_v184_round7_transactional_restore_updater_security_and_previews() {
 fn test_v190_obsidian_bento_dark_and_light_palette_icons_and_headless_ui() {
     use egui::Color32;
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.2");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.3");
 
     // 1. Exact Obsidian Bento (Dark) palette tokens
     let dark = ForgePalette::for_mode(ThemeMode::Dark);
@@ -3161,15 +3165,30 @@ fn test_v190_obsidian_bento_dark_and_light_palette_icons_and_headless_ui() {
     assert_eq!(light.write_blue, Color32::from_rgb(37, 99, 235));
     assert_eq!(light.press_violet, Color32::from_rgb(124, 58, 237));
 
-    // 3. Readable foreground contrast on Obsidian & Alabaster accents
-    assert_eq!(crate::theme::readable_on(dark.accent), Color32::from_rgb(14, 17, 23));
-    assert_eq!(crate::theme::readable_on(dark.grid_green), Color32::from_rgb(14, 17, 23));
-    assert_eq!(crate::theme::readable_on(dark.write_blue), Color32::WHITE);
-    assert_eq!(crate::theme::readable_on(dark.press_violet), Color32::WHITE);
-    assert_eq!(crate::theme::readable_on(light.accent), Color32::WHITE);
-    assert_eq!(crate::theme::readable_on(light.grid_green), Color32::WHITE);
-    assert_eq!(crate::theme::readable_on(light.write_blue), Color32::WHITE);
-    assert_eq!(crate::theme::readable_on(light.press_violet), Color32::WHITE);
+    // 3. Readable foreground contrast on Obsidian & Alabaster accents (WCAG AA >= 4.5:1)
+    for (name, bg) in [
+        ("dark.accent", dark.accent),
+        ("dark.grid_green", dark.grid_green),
+        ("dark.write_blue", dark.write_blue),
+        ("dark.press_violet", dark.press_violet),
+        ("light.accent", light.accent),
+        ("light.grid_green", light.grid_green),
+        ("light.write_blue", light.write_blue),
+        ("light.press_violet", light.press_violet),
+    ] {
+        let fg = readable_on(bg);
+        let ratio = wcag_contrast_ratio(bg, fg);
+        assert!(
+            ratio >= 4.5,
+            "{} üzerinde readable_on kontrastı WCAG AA (>=4.5) olmalı, gerçek: {:.2}",
+            name,
+            ratio
+        );
+    }
+    assert_eq!(readable_on(dark.accent), Color32::from_rgb(14, 17, 23));
+    assert_eq!(readable_on(dark.grid_green), Color32::from_rgb(14, 17, 23));
+    assert_eq!(readable_on(light.write_blue), Color32::WHITE);
+    assert_eq!(readable_on(light.press_violet), Color32::WHITE);
 
     // 4. installer/anvilforge.ico header check (valid ICO magic: 00 00 01 00)
     let ico_path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3726,7 +3745,7 @@ fn test_v191_audit_url_traversal_junctions_install_queue_escape_and_previews() {
 
 #[test]
 fn test_v1100_all_five_features_project_pack_release_notes_backups_drop_pill_and_recents() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.2");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.3");
 
     let forbidden = [
         "anvil office suite",
@@ -4118,7 +4137,7 @@ fn test_v1100_all_five_features_project_pack_release_notes_backups_drop_pill_and
 fn test_v1101_round9_stability_audit_edge_cases() {
     use std::io::Read;
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.2");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.3");
     let tmp = tempfile::tempdir().unwrap();
 
     // ---------------------------------------------------------------------
@@ -4420,7 +4439,7 @@ fn test_v1102_round10_deep_stability_and_polish() {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.2");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.3");
     let tmp = tempfile::tempdir().unwrap();
 
     // ---------------------------------------------------------------------
@@ -4802,4 +4821,366 @@ fn test_v1102_round10_deep_stability_and_polish() {
     assert_eq!(filter_workspace_entries(&sample_ws, None, "sirket").len(), 1);
     assert_eq!(filter_workspace_entries(&sample_ws, None, "isik").len(), 1);
     assert_eq!(filter_workspace_entries(&sample_ws, None, "arsiv").len(), 1);
+}
+
+#[test]
+fn test_v1102_round11_fix_wave_regressions() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // ---------------------------------------------------------------------
+    // 1. Windows Reserved Device Names (spaces before dot, COM0/LPT0, CONIN$/CONOUT$)
+    // ---------------------------------------------------------------------
+    for bad_name in [
+        "CON .2026",
+        "NUL   .txt",
+        "AUX .proje",
+        "CONIN$",
+        "CONOUT$",
+        "COM0",
+        "LPT0",
+        "com0 .test",
+    ] {
+        assert!(
+            validate_project_pack_name(bad_name).is_err(),
+            "Ayrılmış Win32 aygıt adı reddedilmeli: '{}'",
+            bad_name
+        );
+        let zip_entry = format!("AnvilForge/{}.json", bad_name);
+        assert!(
+            validate_archive_entry_path(&zip_entry).is_err(),
+            "Profil arşivinde ayrılmış Win32 aygıt adı reddedilmeli: '{}'",
+            zip_entry
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // 2. WCAG AA >= 4.5:1 on readable_on() across ALL 5 themes + global PointingHand
+    // ---------------------------------------------------------------------
+    let ctx = egui::Context::default();
+    for &mode in ThemeMode::ALL {
+        apply_forge_theme(&ctx, mode);
+        assert_eq!(
+            ctx.style().visuals.interact_cursor,
+            Some(egui::CursorIcon::PointingHand),
+            "{:?} temasında global interact_cursor PointingHand olmalı!",
+            mode
+        );
+        let pal = ForgePalette::for_mode(mode);
+        for (slot, bg) in [
+            ("accent", pal.accent),
+            ("grid_green", pal.grid_green),
+            ("write_blue", pal.write_blue),
+            ("press_violet", pal.press_violet),
+            ("danger_red", pal.danger_red),
+        ] {
+            let fg = readable_on(bg);
+            let ratio = wcag_contrast_ratio(bg, fg);
+            assert!(
+                ratio >= 4.5,
+                "{:?}.{} üzerinde readable_on kontrastı >= 4.5 olmalı, gerçek: {:.2}",
+                mode,
+                slot,
+                ratio
+            );
+            // Hover tonu da WCAG AA >= 4.5 sağlamalı
+            let hover_fill = if fg == egui::Color32::WHITE {
+                egui::Color32::from_rgb(
+                    (bg.r() as f32 * 0.88).round().clamp(0.0, 255.0) as u8,
+                    (bg.g() as f32 * 0.88).round().clamp(0.0, 255.0) as u8,
+                    (bg.b() as f32 * 0.88).round().clamp(0.0, 255.0) as u8,
+                )
+            } else {
+                egui::Color32::from_rgb(
+                    bg.r().saturating_add(14),
+                    bg.g().saturating_add(14),
+                    bg.b().saturating_add(14),
+                )
+            };
+            let hover_ratio = wcag_contrast_ratio(hover_fill, readable_on(hover_fill));
+            assert!(
+                hover_ratio >= 4.5,
+                "{:?}.{} hover kontrastı >= 4.5 olmalı, gerçek: {:.2}",
+                mode,
+                slot,
+                hover_ratio
+            );
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 3. Atomic Project Pack Staging & Overwrite Rollback (existing Bütçe.xlsx preserved!)
+    // ---------------------------------------------------------------------
+    let ws_root = tmp.path().join("r11_ws");
+    let proj_dir = ws_root.join("MevcutProje");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let user_budget = proj_dir.join(PACK_XLSX_NAME);
+    let original_bytes = b"KULLANICI_GERCEK_BUTCE_VERISI_2026";
+    std::fs::write(&user_budget, original_bytes).unwrap();
+    // `Rapor.docx` konumunda engelleyici bir klasör varsa overwrite=true başarısız olmalı
+    // VE mevcut `Bütçe.xlsx` içeriği birebir korunmalıdır!
+    let blocking_docx_dir = proj_dir.join(PACK_DOCX_NAME);
+    std::fs::create_dir_all(&blocking_docx_dir).unwrap();
+    assert!(
+        create_project_pack(&ws_root, "MevcutProje", true).is_err(),
+        "Rapor.docx konumunda klasör varken hata dönmeli!"
+    );
+    assert_eq!(
+        std::fs::read(&user_budget).unwrap(),
+        original_bytes,
+        "Kısmi hata durumunda kullanıcının mevcut Bütçe.xlsx dosyası asla bozulmamalı!"
+    );
+    // Engel kaldırıldığında overwrite=true başarıyla çalışmalı ve .bak/.tmp artığı bırakmamalı
+    std::fs::remove_dir(&blocking_docx_dir).unwrap();
+    let rep = create_project_pack(&ws_root, "MevcutProje", true).unwrap();
+    assert!(rep.xlsx_path.is_file() && rep.docx_path.is_file());
+    for entry in std::fs::read_dir(&proj_dir).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        assert!(
+            !name.contains(".pack.bak.") && !name.contains(".tmp."),
+            "Geçici/yedek dosya artığı kalmamalı: {}",
+            name
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // 4. `--minimized` Startup Race: TrayCommand::ShowWindow clears pending_start_minimized
+    // ---------------------------------------------------------------------
+    let mut app = AnvilForgeApp::new(&ctx);
+    app.settings.minimize_to_tray = true;
+    app.set_test_pending_start_minimized(true);
+    app.send_test_tray_cmd(TrayCommand::ShowWindow);
+    run_frame(&mut app, &ctx, Vec2::new(1140.0, 740.0), vec![]);
+    assert!(
+        !app.is_pending_start_minimized(),
+        "ShowWindow geldikten sonra pending_start_minimized sıfırlanmalı!"
+    );
+    assert!(
+        !app.hidden_in_tray,
+        "ShowWindow geldikten sonra pencere tekrar tepsiye gizlenmemeli!"
+    );
+    run_frame(&mut app, &ctx, Vec2::new(1140.0, 740.0), vec![]);
+    assert!(!app.hidden_in_tray);
+
+    // ---------------------------------------------------------------------
+    // 5. Batch Update: Partial Failure Must NOT Auto-Close Window on Self-Update
+    // ---------------------------------------------------------------------
+    app.batch_update.start([
+        UpdateTarget::App(AppId::AnvilGrid),
+        UpdateTarget::Forge,
+    ]);
+    app.batch_update.set_state(
+        UpdateTarget::App(AppId::AnvilGrid),
+        BatchItemState::Error("İndirme hatası".to_string()),
+    );
+    app.batch_update
+        .set_state(UpdateTarget::Forge, BatchItemState::Cancelled);
+    app.send_test_bg_event(ForgeBgEvent::BatchFinished {
+        updated_count: 0,
+        error_count: 1,
+        has_self_update: true,
+    });
+    app.active_tab = NavTab::Apps;
+    run_frame(&mut app, &ctx, Vec2::new(980.0, 680.0), vec![]);
+    assert!(
+        !app.allow_quit_from_tray,
+        "Kısmi hata varken BatchFinished pencereyi kapatmamalı!"
+    );
+    assert_eq!(
+        app.batch_update.failed_or_cancelled_targets(),
+        vec![UpdateTarget::App(AppId::AnvilGrid), UpdateTarget::Forge]
+    );
+
+    // ---------------------------------------------------------------------
+    // 6. 12-byte OS/2 BMP + Drag-Drop Image Preview + Project Pack Overwrite Reset
+    //    + Detailed Theme Sync Error Reporting
+    // ---------------------------------------------------------------------
+    let mut os2_bmp = vec![0u8; 26];
+    os2_bmp[0..2].copy_from_slice(b"BM");
+    os2_bmp[14..18].copy_from_slice(&12u32.to_le_bytes()); // BITMAPCOREHEADER
+    os2_bmp[18..20].copy_from_slice(&640u16.to_le_bytes());
+    os2_bmp[20..22].copy_from_slice(&480u16.to_le_bytes());
+    assert_eq!(
+        parse_image_dimensions_from_header(&os2_bmp),
+        Some((640, 480, "BMP"))
+    );
+
+    let mut png_hdr = vec![0u8; 24];
+    png_hdr[0..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    png_hdr[12..16].copy_from_slice(b"IHDR");
+    png_hdr[16..20].copy_from_slice(&800u32.to_be_bytes());
+    png_hdr[20..24].copy_from_slice(&600u32.to_be_bytes());
+    let img_path = tmp.path().join("dropped_preview.png");
+    std::fs::write(&img_path, &png_hdr).unwrap();
+    app.active_tab = NavTab::Apps;
+    app.handle_dropped_paths(&ctx, vec![img_path.clone()]);
+    assert_eq!(app.active_tab, NavTab::Home);
+    assert!(app.preview_drawer_open);
+    assert!(app
+        .selected_preview_info
+        .as_ref()
+        .map(|i| i.summary_badges.iter().any(|b| b == "800 × 600 px"))
+        .unwrap_or(false));
+
+    // Project Pack overwrite checkbox resets on Escape
+    app.open_workspace_folder(ws_root.clone());
+    app.project_pack_open = true;
+    app.project_pack_overwrite = true;
+    run_frame(
+        &mut app,
+        &ctx,
+        Vec2::new(1140.0, 740.0),
+        vec![Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(!app.project_pack_open);
+    assert!(
+        !app.project_pack_overwrite,
+        "Proje Paketi kapatıldığında üzerine yazma onay kutusu sıfırlanmalı!"
+    );
+
+    // Theme sync detailed error reporting
+    let sync_root = tmp.path().join("theme_sync_root");
+    std::fs::create_dir_all(sync_root.join("AnvilGrid")).unwrap();
+    std::fs::create_dir_all(sync_root.join("AnvilWrite")).unwrap();
+    std::fs::write(sync_root.join("AnvilGrid").join("settings.json"), "{}").unwrap();
+    std::fs::write(
+        sync_root.join("AnvilWrite").join("settings.json"),
+        "{ bozuk_json",
+    )
+    .unwrap();
+    let sync_rep = sync_theme_to_installed_apps_in(
+        &sync_root,
+        ThemeMode::Midnight,
+        &[AppId::AnvilGrid, AppId::AnvilWrite],
+    );
+    assert_eq!(sync_rep.synced, 1);
+    assert_eq!(sync_rep.failed, 1);
+    assert!(sync_rep.first_error.is_some());
+}
+
+#[test]
+fn test_v1102_wave2_rollback_bak_canonical_progids_unique_tmp_and_theme_labels() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // ---------------------------------------------------------------------
+    // 1. Rollback `.bak` preservation: remove_src_on_err=false NEVER deletes `.bak`
+    // ---------------------------------------------------------------------
+    let blocking_dir = tmp.path().join("locked_target_dir");
+    std::fs::create_dir_all(&blocking_dir).unwrap();
+
+    let pack_bak = tmp.path().join("Bütçe.xlsx.pack.bak.test");
+    std::fs::write(&pack_bak, b"ORIGINAL_BUDGET_BAK").unwrap();
+    assert!(
+        crate::project_pack::replace_file_atomic_impl(&pack_bak, &blocking_dir, false).is_err(),
+        "Hedef klasörken atomik taşıma hata vermeli"
+    );
+    assert!(
+        pack_bak.is_file(),
+        "remove_src_on_err=false ile rollback .bak dosyası hata yolunda ASLA silinmemeli!"
+    );
+    assert_eq!(std::fs::read(&pack_bak).unwrap(), b"ORIGINAL_BUDGET_BAK");
+
+    let prof_bak = tmp.path().join("settings.json.restore.bak.test");
+    std::fs::write(&prof_bak, b"{\"theme\":\"Midnight\"}").unwrap();
+    assert!(
+        crate::profile_sync::replace_file_atomic_impl(&prof_bak, &blocking_dir, false).is_err()
+    );
+    assert!(
+        prof_bak.is_file(),
+        "profile_sync rollback .bak dosyası hata yolunda ASLA silinmemeli!"
+    );
+
+    // Başarılı geri yükleme hedefe yazar ve ancak ondan sonra .bak dosyasını temizler
+    let restore_dst = tmp.path().join("restored_budget.xlsx");
+    std::fs::write(&restore_dst, b"CORRUPTED_PARTIAL").unwrap();
+    crate::project_pack::restore_backup_atomic(&pack_bak, &restore_dst).unwrap();
+    assert_eq!(std::fs::read(&restore_dst).unwrap(), b"ORIGINAL_BUDGET_BAK");
+    assert!(!pack_bak.exists());
+
+    let restore_prof_dst = tmp.path().join("restored_settings.json");
+    std::fs::write(&restore_prof_dst, b"{}").unwrap();
+    crate::profile_sync::restore_backup_atomic(&prof_bak, &restore_prof_dst).unwrap();
+    assert_eq!(
+        std::fs::read(&restore_prof_dst).unwrap(),
+        b"{\"theme\":\"Midnight\"}"
+    );
+    assert!(!prof_bak.exists());
+
+    // ---------------------------------------------------------------------
+    // 2. Canonical ProgID alignment & `Software\RegisteredApplications` LAST
+    // ---------------------------------------------------------------------
+    assert_eq!(canonical_prog_id(AppId::AnvilGrid), "AnvilGrid.Spreadsheet");
+    assert_eq!(canonical_prog_id(AppId::AnvilWrite), "AnvilWrite.Document");
+    assert_eq!(canonical_prog_id(AppId::AnvilPress), "AnvilPress.PDF");
+
+    for &app_id in AppId::ALL {
+        let exe = PathBuf::from(format!(r"C:\Program Files\{}\{}", app_id.name(), app_id.exe_name()));
+        let entries = default_app_registry_entries(app_id, &exe);
+        assert!(!entries.is_empty());
+
+        let last = entries.last().unwrap();
+        assert_eq!(
+            last.subkey, r"Software\RegisteredApplications",
+            "{} için RegisteredApplications en son yazılmalı!",
+            app_id.name()
+        );
+        assert_eq!(last.value_name, app_id.name());
+
+        for &ext in default_extensions_for_app(app_id) {
+            assert_eq!(prog_id_for_ext(app_id, ext), canonical_prog_id(app_id));
+            assert!(
+                entries.iter().any(|e| {
+                    e.subkey == format!(r"Software\{}\Capabilities\FileAssociations", app_id.name())
+                        && e.value_name == ext
+                        && e.value_data == canonical_prog_id(app_id)
+                }),
+                "{} / {} için kanonik ProgID FileAssociations kaydı bulunmalı",
+                app_id.name(),
+                ext
+            );
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 3. Unique profile export temp ZIP naming (AtomicU64 + with_file_name)
+    // ---------------------------------------------------------------------
+    let target_zip = tmp.path().join("yedek.anvilprofile.zip");
+    let t1 = crate::profile_sync::profile_export_temp_path(&target_zip);
+    let t2 = crate::profile_sync::profile_export_temp_path(&target_zip);
+    assert_ne!(t1, t2, "Ardışık dışa aktarım geçici dosya adları çakışmamalı!");
+    assert_eq!(t1.parent(), target_zip.parent());
+    assert_eq!(t2.parent(), target_zip.parent());
+
+    let no_ext = tmp.path().join("profil_yedegi");
+    let t3 = crate::profile_sync::profile_export_temp_path(&no_ext);
+    assert!(
+        t3.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("profil_yedegi.tmp."),
+        "Uzantısız hedef adı bozulmamalı: {:?}",
+        t3
+    );
+
+    // ---------------------------------------------------------------------
+    // 4. Aligned 5 theme display names & serde alias backward-compatibility
+    // ---------------------------------------------------------------------
+    let short_labels: Vec<&str> = ThemeMode::ALL.iter().map(|m| m.short_label_tr()).collect();
+    assert_eq!(
+        short_labels,
+        vec!["Koyu", "Koyu Gri", "Açık", "Beyaz", "Renkli"]
+    );
+    assert_eq!(
+        serde_json::from_str::<ThemeMode>("\"Light\"").unwrap(),
+        ThemeMode::Light
+    );
+    assert_eq!(
+        serde_json::from_str::<ThemeMode>("\"Colorful\"").unwrap(),
+        ThemeMode::Light
+    );
 }

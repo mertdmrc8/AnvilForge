@@ -142,6 +142,7 @@ pub(crate) fn write_file_atomic(target: &Path, content: &str) -> Result<(), Stri
 
     #[cfg(windows)]
     {
+        use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         use std::time::Duration;
 
@@ -160,16 +161,35 @@ pub(crate) fn write_file_atomic(target: &Path, content: &str) -> Result<(), Stri
             fn GetLastError() -> u32;
         }
 
-        let src_w: Vec<u16> = tmp
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dst_w: Vec<u16> = target
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let to_wide_lp = |p: &Path| -> Vec<u16> {
+            let raw = p.to_string_lossy();
+            let owned: String;
+            let eff: &OsStr = if raw.starts_with(r"\\?\") {
+                p.as_os_str()
+            } else if raw.chars().count() >= 240 {
+                let norm = raw.replace('/', "\\");
+                if let Some(rest) = norm.strip_prefix(r"\\") {
+                    owned = format!(r"\\?\UNC\{}", rest);
+                    OsStr::new(&owned)
+                } else if norm.len() >= 3
+                    && norm.as_bytes()[0].is_ascii_alphabetic()
+                    && norm.as_bytes()[1] == b':'
+                    && norm.as_bytes()[2] == b'\\'
+                {
+                    owned = format!(r"\\?\{}", norm);
+                    OsStr::new(&owned)
+                } else {
+                    p.as_os_str()
+                }
+            } else {
+                p.as_os_str()
+            };
+            eff.encode_wide().chain(std::iter::once(0)).collect()
+        };
+
+        let src_w = to_wide_lp(&tmp);
+        let dst_w = to_wide_lp(target);
+        const BACKOFF_MS: [u64; 3] = [25, 50, 75];
 
         let mut last_err = 0u32;
         for attempt in 0..4 {
@@ -185,9 +205,9 @@ pub(crate) fn write_file_atomic(target: &Path, content: &str) -> Result<(), Stri
             }
             last_err = unsafe { GetLastError() };
             if (last_err == ERROR_SHARING_VIOLATION || last_err == ERROR_ACCESS_DENIED)
-                && attempt < 3
+                && attempt < BACKOFF_MS.len()
             {
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
                 continue;
             }
             break;
@@ -488,10 +508,28 @@ fn patch_string_key_in_json_file(
     write_file_atomic(settings_path, &serialized)
 }
 
-/// Seçili temayı kurulu veya veri klasörü mevcut olan `AnvilGrid`, `AnvilWrite` ve `AnvilPress` uygulamalarına eşitler.
-pub fn sync_theme_to_installed_apps(theme: ThemeMode, installed_ids: &[AppId]) -> usize {
-    let root = local_app_data_root();
-    let mut synced = 0usize;
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThemeSyncReport {
+    pub synced: usize,
+    pub failed: usize,
+    pub first_error: Option<String>,
+}
+
+/// Seçili temayı kurulu veya veri klasörü mevcut olan `AnvilGrid`, `AnvilWrite` ve `AnvilPress`
+/// uygulamalarına eşitler; başarılı ve başarısız uygulama sayılarını ayrıntılı olarak döndürür.
+pub fn sync_theme_to_installed_apps_detailed(
+    theme: ThemeMode,
+    installed_ids: &[AppId],
+) -> ThemeSyncReport {
+    sync_theme_to_installed_apps_in(&local_app_data_root(), theme, installed_ids)
+}
+
+pub fn sync_theme_to_installed_apps_in(
+    root: &Path,
+    theme: ThemeMode,
+    installed_ids: &[AppId],
+) -> ThemeSyncReport {
+    let mut report = ThemeSyncReport::default();
     for id in [AppId::AnvilGrid, AppId::AnvilWrite, AppId::AnvilPress] {
         let dir = root.join(id.name());
         let is_installed = installed_ids.contains(&id);
@@ -499,9 +537,21 @@ pub fn sync_theme_to_installed_apps(theme: ThemeMode, installed_ids: &[AppId]) -
             continue;
         }
         let path = dir.join("settings.json");
-        if patch_theme_in_json_file(&path, theme).is_ok() {
-            synced += 1;
+        match patch_theme_in_json_file(&path, theme) {
+            Ok(()) => report.synced += 1,
+            Err(e) => {
+                report.failed += 1;
+                if report.first_error.is_none() {
+                    report.first_error = Some(format!("{}: {}", id.name(), e));
+                }
+            }
         }
     }
-    synced
+    report
+}
+
+/// Seçili temayı kurulu veya veri klasörü mevcut olan `AnvilGrid`, `AnvilWrite` ve `AnvilPress` uygulamalarına eşitler.
+#[allow(dead_code)]
+pub fn sync_theme_to_installed_apps(theme: ThemeMode, installed_ids: &[AppId]) -> usize {
+    sync_theme_to_installed_apps_detailed(theme, installed_ids).synced
 }

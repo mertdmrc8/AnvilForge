@@ -113,6 +113,7 @@ mod imp {
     const WM_APP: u32 = 0x8000;
     const WM_TRAY_ICON: u32 = WM_APP + 1;
     const WM_TRAY_BALLOON: u32 = WM_APP + 2;
+    const MSGFLT_ALLOW: u32 = 1;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
@@ -344,6 +345,12 @@ mod imp {
         fn RegisterWindowMessageW(lp_string: *const u16) -> u32;
         fn SetTimer(hwnd: Hwnd, n_id_event: usize, u_elapse: u32, lp_timer_func: usize) -> usize;
         fn KillTimer(hwnd: Hwnd, u_id_event: usize) -> i32;
+        fn ChangeWindowMessageFilterEx(
+            hwnd: Hwnd,
+            message: u32,
+            action: u32,
+            p_change_filter_struct: *mut c_void,
+        ) -> i32;
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -514,7 +521,7 @@ mod imp {
                 let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
                 if got > 0 {
                     let title = String::from_utf16_lossy(&buf[..got as usize]);
-                    if title.starts_with("Anvil Forge") {
+                    if title.starts_with("AnvilForge") || title.starts_with("Anvil Forge") {
                         st.found = hwnd;
                         return 0;
                     }
@@ -629,7 +636,7 @@ mod imp {
         nid.u_flags = NIF_MESSAGE | NIF_TIP | if icon != 0 { NIF_ICON } else { 0 };
         nid.u_callback_message = WM_TRAY_ICON;
         nid.h_icon = icon;
-        copy_wide_into(&mut nid.sz_tip, "Anvil Forge — Uygulama Başlatıcı");
+        copy_wide_into(&mut nid.sz_tip, "AnvilForge — Uygulama Başlatıcı");
         Shell_NotifyIconW(NIM_ADD, &mut nid);
     }
 
@@ -655,7 +662,7 @@ mod imp {
                 )),
             };
             if let Err(ref err) = result {
-                sh.post_balloon("Anvil Forge", err);
+                sh.post_balloon("AnvilForge", err);
             }
             let _ = sh
                 .tx
@@ -667,7 +674,7 @@ mod imp {
     fn spawn_tray_update_check(sh: Arc<TrayShared>, manual: bool) {
         if sh.update_check_running.swap(true, Ordering::SeqCst) {
             if manual {
-                sh.post_balloon("Anvil Forge", "Güncelleme denetimi zaten sürüyor...");
+                sh.post_balloon("AnvilForge", "Güncelleme denetimi zaten sürüyor...");
             }
             return;
         }
@@ -724,7 +731,7 @@ mod imp {
 
             if updates_found > 0 {
                 sh.post_balloon(
-                    "Anvil Forge — Güncelleme Hazır",
+                    "AnvilForge — Güncelleme Hazır",
                     &format!(
                         "{} yeni güncelleme mevcut. Yüklemek için tepsi simgesine tıklayın.",
                         updates_found
@@ -733,12 +740,12 @@ mod imp {
             } else if manual {
                 if had_error {
                     sh.post_balloon(
-                        "Anvil Forge — Güncelleme",
+                        "AnvilForge — Güncelleme",
                         "Bazı uygulamalar için sürüm denetimi tamamlanamadı.",
                     );
                 } else {
                     sh.post_balloon(
-                        "Anvil Forge — Güncel",
+                        "AnvilForge — Güncel",
                         "Tüm Anvil uygulamaları güncel.",
                     );
                 }
@@ -790,7 +797,7 @@ mod imp {
                 } else if ev == WM_RBUTTONUP {
                     let hmenu = CreatePopupMenu();
                     if hmenu != 0 {
-                        let s_show = to_wide("Anvil Forge'u Göster");
+                        let s_show = to_wide("AnvilForge'u Göster");
                         let s_grid = to_wide("+ Yeni Tablo (AnvilGrid)");
                         let s_write = to_wide("+ Yeni Belge (AnvilWrite)");
                         let s_press = to_wide("+ PDF Düzenle (AnvilPress)");
@@ -1078,6 +1085,16 @@ mod imp {
                     return;
                 }
                 TRAY_HWND_GLOBAL.store(hwnd, Ordering::SeqCst);
+                if act_msg != 0 {
+                    // UIPI koruması: yükseltilmiş (admin) oturumda çalışan tepsi penceresi,
+                    // normal kullanıcıdan gelen tek-örnek uyandırma mesajını kabul etmelidir.
+                    let _ = ChangeWindowMessageFilterEx(
+                        hwnd,
+                        act_msg,
+                        MSGFLT_ALLOW,
+                        std::ptr::null_mut(),
+                    );
+                }
 
                 let icon = load_tray_icon(hinst);
                 TRAY_ICON_HANDLE.store(icon, Ordering::SeqCst);

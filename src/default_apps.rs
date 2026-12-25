@@ -28,17 +28,26 @@ pub fn default_extensions_for_app(app: AppId) -> &'static [&'static str] {
     }
 }
 
-pub fn prog_id_for_ext(app: AppId, ext: &str) -> String {
-    let clean = ext.trim_start_matches('.');
-    format!("{}.{}", app.name(), clean)
+/// Her Anvil uygulaması için kardeş uygulamalarla (AnvilGrid / AnvilWrite / AnvilPress)
+/// birebir aynı kanonik Windows ProgID adını döndürür.
+pub fn canonical_prog_id(app: AppId) -> &'static str {
+    match app {
+        AppId::AnvilGrid => "AnvilGrid.Spreadsheet",
+        AppId::AnvilWrite => "AnvilWrite.Document",
+        AppId::AnvilPress => "AnvilPress.PDF",
+    }
 }
 
-fn friendly_type_name(app: AppId, ext: &str) -> String {
-    let upper = ext.trim_start_matches('.').to_ascii_uppercase();
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn prog_id_for_ext(app: AppId, _ext: &str) -> String {
+    canonical_prog_id(app).to_string()
+}
+
+fn canonical_friendly_type_name(app: AppId) -> String {
     match app {
-        AppId::AnvilGrid => format!("{} Elektronik Tablo ({})", app.name(), upper),
-        AppId::AnvilWrite => format!("{} Belgesi ({})", app.name(), upper),
-        AppId::AnvilPress => format!("{} PDF Belgesi ({})", app.name(), upper),
+        AppId::AnvilGrid => "AnvilGrid Elektronik Tablo".to_string(),
+        AppId::AnvilWrite => "AnvilWrite Belgesi".to_string(),
+        AppId::AnvilPress => "AnvilPress PDF Belgesi".to_string(),
     }
 }
 
@@ -99,8 +108,9 @@ pub fn default_app_registry_entries(app: AppId, exe_path: &Path) -> Vec<Registry
     let cap_assoc_subkey = format!(r"{}\FileAssociations", cap_subkey);
 
     let mut entries = Vec::new();
+    let prog_id = canonical_prog_id(app).to_string();
 
-    // Applications\<ExeName>\shell\open\command
+    // 1. Applications\<ExeName>\shell\open\command
     entries.push(RegistryStringEntry {
         subkey: format!(
             r"Software\Classes\Applications\{}\shell\open\command",
@@ -110,7 +120,38 @@ pub fn default_app_registry_entries(app: AppId, exe_path: &Path) -> Vec<Registry
         value_data: open_cmd.clone(),
     });
 
-    // Capabilities & RegisteredApplications
+    // 2. Kanonik ProgId tanımı, simge ve açma komutu
+    entries.push(RegistryStringEntry {
+        subkey: format!(r"Software\Classes\{}", prog_id),
+        value_name: String::new(),
+        value_data: canonical_friendly_type_name(app),
+    });
+    entries.push(RegistryStringEntry {
+        subkey: format!(r"Software\Classes\{}\DefaultIcon", prog_id),
+        value_name: String::new(),
+        value_data: default_icon,
+    });
+    entries.push(RegistryStringEntry {
+        subkey: format!(r"Software\Classes\{}\shell\open\command", prog_id),
+        value_name: String::new(),
+        value_data: open_cmd,
+    });
+
+    // 3. Uzantı bazlı OpenWithProgids ve Capabilities\FileAssociations
+    for &ext in default_extensions_for_app(app) {
+        entries.push(RegistryStringEntry {
+            subkey: format!(r"Software\Classes\{}\OpenWithProgids", ext),
+            value_name: prog_id.clone(),
+            value_data: String::new(),
+        });
+        entries.push(RegistryStringEntry {
+            subkey: cap_assoc_subkey.clone(),
+            value_name: ext.to_string(),
+            value_data: prog_id.clone(),
+        });
+    }
+
+    // 4. Capabilities üst-verileri
     entries.push(RegistryStringEntry {
         subkey: cap_subkey.clone(),
         value_name: "ApplicationName".to_string(),
@@ -121,42 +162,14 @@ pub fn default_app_registry_entries(app: AppId, exe_path: &Path) -> Vec<Registry
         value_name: "ApplicationDescription".to_string(),
         value_data: format!("{} — {}", app_name, app.tagline_tr()),
     });
+
+    // 5. `Software\RegisteredApplications\<App>` EN SON yazılır: yalnızca tüm ProgId ve
+    // FileAssociations anahtarları eksiksiz yazıldıktan sonra Windows'a duyurulur.
     entries.push(RegistryStringEntry {
         subkey: r"Software\RegisteredApplications".to_string(),
         value_name: app_name.to_string(),
         value_data: cap_subkey,
     });
-
-    // Uzantı bazlı ProgId, OpenWithProgids ve FileAssociations
-    for &ext in default_extensions_for_app(app) {
-        let prog_id = prog_id_for_ext(app, ext);
-
-        entries.push(RegistryStringEntry {
-            subkey: format!(r"Software\Classes\{}", prog_id),
-            value_name: String::new(),
-            value_data: friendly_type_name(app, ext),
-        });
-        entries.push(RegistryStringEntry {
-            subkey: format!(r"Software\Classes\{}\DefaultIcon", prog_id),
-            value_name: String::new(),
-            value_data: default_icon.clone(),
-        });
-        entries.push(RegistryStringEntry {
-            subkey: format!(r"Software\Classes\{}\shell\open\command", prog_id),
-            value_name: String::new(),
-            value_data: open_cmd.clone(),
-        });
-        entries.push(RegistryStringEntry {
-            subkey: format!(r"Software\Classes\{}\OpenWithProgids", ext),
-            value_name: prog_id.clone(),
-            value_data: String::new(),
-        });
-        entries.push(RegistryStringEntry {
-            subkey: cap_assoc_subkey.clone(),
-            value_name: ext.to_string(),
-            value_data: prog_id,
-        });
-    }
 
     entries
 }
@@ -277,8 +290,9 @@ fn write_hkcu_string_entries(entries: &[RegistryStringEntry]) -> Result<(), Stri
 
     type Hkey = isize;
     const HKEY_CURRENT_USER: Hkey = -2147483647;
-    const KEY_WRITE: u32 = 0x20006;
+    const KEY_READ_WRITE: u32 = 0x2001F;
     const REG_SZ: u32 = 1;
+    const REG_CREATED_NEW_KEY: u32 = 1;
 
     #[link(name = "advapi32")]
     extern "system" {
@@ -293,6 +307,21 @@ fn write_hkcu_string_entries(entries: &[RegistryStringEntry]) -> Result<(), Stri
             phk_result: *mut Hkey,
             lpdw_disposition: *mut u32,
         ) -> i32;
+        fn RegOpenKeyExW(
+            hkey: Hkey,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut Hkey,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: Hkey,
+            lp_value_name: *const u16,
+            reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
         fn RegSetValueExW(
             hkey: Hkey,
             lp_value_name: *const u16,
@@ -301,6 +330,8 @@ fn write_hkcu_string_entries(entries: &[RegistryStringEntry]) -> Result<(), Stri
             lp_data: *const u8,
             cb_data: u32,
         ) -> i32;
+        fn RegDeleteValueW(hkey: Hkey, lp_value_name: *const u16) -> i32;
+        fn RegDeleteKeyW(hkey: Hkey, lp_sub_key: *const u16) -> i32;
         fn RegCloseKey(hkey: Hkey) -> i32;
     }
 
@@ -311,9 +342,91 @@ fn write_hkcu_string_entries(entries: &[RegistryStringEntry]) -> Result<(), Stri
             .collect()
     }
 
+    struct RegRollbackItem {
+        subkey: String,
+        value_name: String,
+        prev_val: Option<(u32, Vec<u8>)>,
+        created_new_key: bool,
+    }
+
+    unsafe fn read_existing_value(hkey: Hkey, name_ptr: *const u16) -> Option<(u32, Vec<u8>)> {
+        let mut val_type: u32 = 0;
+        let mut cb_data: u32 = 0;
+        let rc = RegQueryValueExW(
+            hkey,
+            name_ptr,
+            std::ptr::null_mut(),
+            &mut val_type,
+            std::ptr::null_mut(),
+            &mut cb_data,
+        );
+        if rc != 0 || cb_data > 65_536 {
+            return None;
+        }
+        let mut buf = vec![0u8; cb_data as usize];
+        let rc2 = RegQueryValueExW(
+            hkey,
+            name_ptr,
+            std::ptr::null_mut(),
+            &mut val_type,
+            buf.as_mut_ptr(),
+            &mut cb_data,
+        );
+        if rc2 != 0 {
+            return None;
+        }
+        buf.truncate(cb_data as usize);
+        Some((val_type, buf))
+    }
+
+    unsafe fn rollback_hkcu(applied: Vec<RegRollbackItem>) {
+        for item in applied.into_iter().rev() {
+            let wsub = to_w(&item.subkey);
+            let mut hkey: Hkey = 0;
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                wsub.as_ptr(),
+                0,
+                KEY_READ_WRITE,
+                &mut hkey,
+            ) == 0
+                && hkey != 0
+            {
+                let wname_opt = if item.value_name.is_empty() {
+                    None
+                } else {
+                    Some(to_w(&item.value_name))
+                };
+                let name_ptr = wname_opt
+                    .as_ref()
+                    .map(|v| v.as_ptr())
+                    .unwrap_or(std::ptr::null());
+                if let Some((prev_type, prev_bytes)) = item.prev_val {
+                    let _ = RegSetValueExW(
+                        hkey,
+                        name_ptr,
+                        0,
+                        prev_type,
+                        prev_bytes.as_ptr(),
+                        prev_bytes.len() as u32,
+                    );
+                } else {
+                    let _ = RegDeleteValueW(hkey, name_ptr);
+                }
+                let _ = RegCloseKey(hkey);
+            }
+            if item.created_new_key {
+                let _ = RegDeleteKeyW(HKEY_CURRENT_USER, wsub.as_ptr());
+            }
+        }
+    }
+
+    let mut applied: Vec<RegRollbackItem> = Vec::with_capacity(entries.len());
+
     for entry in entries {
         let wsub = to_w(&entry.subkey);
         let mut hkey: Hkey = 0;
+        let mut disposition: u32 = 0;
         let rc = unsafe {
             RegCreateKeyExW(
                 HKEY_CURRENT_USER,
@@ -321,13 +434,16 @@ fn write_hkcu_string_entries(entries: &[RegistryStringEntry]) -> Result<(), Stri
                 0,
                 std::ptr::null(),
                 0,
-                KEY_WRITE,
+                KEY_READ_WRITE,
                 std::ptr::null(),
                 &mut hkey,
-                std::ptr::null_mut(),
+                &mut disposition,
             )
         };
         if rc != 0 || hkey == 0 {
+            unsafe {
+                rollback_hkcu(applied);
+            }
             return Err(format!(
                 "Kayıt defteri anahtarı oluşturulamadı ({} · hata: {})",
                 entry.subkey, rc
@@ -345,6 +461,7 @@ fn write_hkcu_string_entries(entries: &[RegistryStringEntry]) -> Result<(), Stri
             .as_ref()
             .map(|v| v.as_ptr())
             .unwrap_or(std::ptr::null());
+        let prev_val = unsafe { read_existing_value(hkey, name_ptr) };
 
         let rc_set = unsafe {
             RegSetValueExW(
@@ -360,11 +477,26 @@ fn write_hkcu_string_entries(entries: &[RegistryStringEntry]) -> Result<(), Stri
             let _ = RegCloseKey(hkey);
         }
         if rc_set != 0 {
+            if disposition == REG_CREATED_NEW_KEY {
+                unsafe {
+                    let _ = RegDeleteKeyW(HKEY_CURRENT_USER, wsub.as_ptr());
+                }
+            }
+            unsafe {
+                rollback_hkcu(applied);
+            }
             return Err(format!(
                 "Kayıt defteri değeri yazılamadı ({} / {} · hata: {})",
                 entry.subkey, entry.value_name, rc_set
             ));
         }
+
+        applied.push(RegRollbackItem {
+            subkey: entry.subkey.clone(),
+            value_name: entry.value_name.clone(),
+            prev_val,
+            created_new_key: disposition == REG_CREATED_NEW_KEY,
+        });
     }
     Ok(())
 }

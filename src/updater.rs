@@ -471,7 +471,7 @@ impl UpdateTarget {
 
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Forge => "Anvil Forge",
+            Self::Forge => "AnvilForge",
             Self::App(id) => id.name(),
         }
     }
@@ -1127,7 +1127,10 @@ pub fn start_batch_parallel_update(
         let mut updated_count = 0usize;
         let mut has_self_update = false;
         for (target, out_path) in downloaded {
-            if cancel_flag.load(Ordering::SeqCst) {
+            let is_self_update = target == UpdateTarget::Forge;
+            // Kullanıcı iptal ettiyse VEYA diğer uygulamalarda hata oluştuysa Forge kendi kendini
+            // kapatıp hata/yeniden-dene ekranını yok etmemelidir.
+            if cancel_flag.load(Ordering::SeqCst) || (is_self_update && error_count > 0) {
                 let _ = std::fs::remove_file(&out_path);
                 let _ = tx.send(ForgeBgEvent::BatchItemUpdate {
                     target,
@@ -1136,7 +1139,6 @@ pub fn start_batch_parallel_update(
                 ctx.request_repaint();
                 continue;
             }
-            let is_self_update = target == UpdateTarget::Forge;
             let _ = tx.send(ForgeBgEvent::BatchItemUpdate {
                 target,
                 state: BatchItemState::Installing,
@@ -1144,11 +1146,12 @@ pub fn start_batch_parallel_update(
             ctx.request_repaint();
 
             let wait_for_exit = !is_self_update;
-            match launch_setup_elevated_win32_with_args(
-                &out_path,
-                wait_for_exit,
-                "/VERYSILENT /NORESTART /CLOSEAPPLICATIONS",
-            ) {
+            let install_args = if is_self_update {
+                "/VERYSILENT /NORESTART /CLOSEAPPLICATIONS"
+            } else {
+                "/VERYSILENT /NORESTART /CLOSEAPPLICATIONS /NOAUTOSTART"
+            };
+            match launch_setup_elevated_win32_with_args(&out_path, wait_for_exit, install_args) {
                 Ok(()) => {
                     if wait_for_exit {
                         let _ = std::fs::remove_file(&out_path);

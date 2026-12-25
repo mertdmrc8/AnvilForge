@@ -22,6 +22,8 @@ pub const AUTOSTART_VALUE_NAME: &str = "AnvilForge";
 
 /// Önbellek tarama derinlik üst sınırı (döngüsel bağlantı / derin ağaç koruması).
 const MAX_CACHE_SCAN_DEPTH: usize = 5;
+/// Önbellek tarama sırasında ziyaret edilecek maksimum dosya/klasör sayısı (UI donması koruması).
+const MAX_CACHE_SCAN_ENTRIES: usize = 10_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppFootprintEntry {
@@ -170,8 +172,12 @@ pub fn scan_cleanable_cache_in(dirs: &[PathBuf]) -> CacheScanReport {
         total_bytes: 0,
         scanned_roots: dirs.to_vec(),
     };
+    let mut visited = 0usize;
     for root in dirs {
-        scan_path_recursive(root, 0, &mut report);
+        if visited >= MAX_CACHE_SCAN_ENTRIES {
+            break;
+        }
+        scan_path_recursive(root, 0, &mut visited, &mut report);
     }
     report
 }
@@ -191,10 +197,19 @@ fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
     false
 }
 
-fn scan_path_recursive(path: &Path, depth: usize, report: &mut CacheScanReport) {
-    if depth > MAX_CACHE_SCAN_DEPTH || is_protected_cache_entry(path) {
+fn scan_path_recursive(
+    path: &Path,
+    depth: usize,
+    visited: &mut usize,
+    report: &mut CacheScanReport,
+) {
+    if depth > MAX_CACHE_SCAN_DEPTH
+        || *visited >= MAX_CACHE_SCAN_ENTRIES
+        || is_protected_cache_entry(path)
+    {
         return;
     }
+    *visited += 1;
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
@@ -209,7 +224,10 @@ fn scan_path_recursive(path: &Path, depth: usize, report: &mut CacheScanReport) 
             return;
         };
         for entry in rd.flatten() {
-            scan_path_recursive(&entry.path(), depth + 1, report);
+            if *visited >= MAX_CACHE_SCAN_ENTRIES {
+                break;
+            }
+            scan_path_recursive(&entry.path(), depth + 1, visited, report);
         }
     }
 }
