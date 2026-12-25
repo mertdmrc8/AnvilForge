@@ -1,5 +1,5 @@
-//! Anvil Forge — 5 ortak Anvil teması (AnvilGrid & AnvilWrite ile birebir uyumlu)
-//! ve UI/UX Pro Max Flat Fluent tasarım jetonları.
+//! Anvil Forge — Obsidian Bento Studio (Koyu & Açık) ve 5 ortak Anvil teması
+//! tasarım jetonları (AnvilGrid, AnvilWrite & AnvilPress ile uyumlu).
 
 use egui::{
     Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, Sense, Stroke, Style, Ui,
@@ -29,9 +29,9 @@ impl ThemeMode {
 
     pub fn label_tr(self) -> &'static str {
         match self {
-            Self::Dark => "Koyu (Siyah)",
+            Self::Dark => "Koyu (Obsidian Bento)",
             Self::DarkGray => "Koyu Gri",
-            Self::Light => "Renkli (Anvil Turuncusu)",
+            Self::Light => "Açık (Alabaster Bento)",
             Self::White => "Beyaz (Minimal)",
             Self::Midnight => "Gece Mavisi",
         }
@@ -39,11 +39,11 @@ impl ThemeMode {
 
     pub fn desc_tr(self) -> &'static str {
         match self {
-            Self::Dark => "Yüksek kontrastlı modern koyu Anvil Forge görünümü",
-            Self::DarkGray => "Koyu Gri — göz yormayan nötr grafit tonlar",
-            Self::Light => "İmza Anvil kor turuncusu üst bar ve aydınlık çalışma alanı",
-            Self::White => "Beyaz — ultra sade ve minimalist açık tema",
-            Self::Midnight => "Derin lacivert-slate arka plan ve kor turuncusu vurgular",
+            Self::Dark => "Derin obsidian yüzeyler, 1px hairline çerçeve ve kehribar vurgular",
+            Self::DarkGray => "Koyu Gri — göz yormayan nötr grafit Bento yüzeyler",
+            Self::Light => "Aydınlık alabaster tuval, net beyaz kartlar ve kor turuncusu vurgular",
+            Self::White => "Beyaz — ultra sade ve minimalist açık Bento tema",
+            Self::Midnight => "Derin lacivert-slate Bento yüzeyler ve kor kehribar vurgular",
         }
     }
 
@@ -51,7 +51,7 @@ impl ThemeMode {
         match self {
             Self::Dark => "Koyu",
             Self::DarkGray => "Koyu Gri",
-            Self::Light => "Renkli",
+            Self::Light => "Açık",
             Self::White => "Beyaz",
             Self::Midnight => "Gece",
         }
@@ -72,7 +72,7 @@ impl ThemeMode {
     }
 
     pub fn has_light_title_bar(self) -> bool {
-        matches!(self, Self::White)
+        matches!(self, Self::Light | Self::White)
     }
 
     /// JSON `"theme"` alanı için exact serde enum adı (`AnvilGrid` ve `AnvilWrite` ile birebir).
@@ -110,7 +110,7 @@ impl ThemeMode {
 #[derive(Clone, Copy, Debug)]
 pub struct ForgePalette {
     pub dark: bool,
-    /// Anvil Forge kor turuncusu ana vurgu
+    /// Anvil Forge imza vurgu rengi
     pub accent: Color32,
     pub accent_bright: Color32,
     /// Uygulama marka renkleri
@@ -148,149 +148,213 @@ impl ForgePalette {
         }
     }
 
+    /// Obsidian Bento Studio — Koyu
     pub fn dark() -> Self {
         Self {
             dark: true,
-            accent: Color32::from_rgb(217, 78, 20),
-            accent_bright: Color32::from_rgb(251, 146, 60),
-            grid_green: Color32::from_rgb(24, 128, 72),
-            grid_green_bright: Color32::from_rgb(62, 198, 122),
-            write_blue: Color32::from_rgb(24, 90, 189),
+            accent: Color32::from_rgb(245, 158, 11),        // #F59E0B Forge Accent
+            accent_bright: Color32::from_rgb(245, 158, 11), // #F59E0B
+            grid_green: Color32::from_rgb(16, 185, 129),    // #10B981 Grid
+            grid_green_bright: Color32::from_rgb(52, 211, 153),
+            write_blue: Color32::from_rgb(59, 130, 246),    // #3B82F6 Write
             write_blue_bright: Color32::from_rgb(96, 165, 250),
-            press_violet: Color32::from_rgb(109, 40, 217),
+            press_violet: Color32::from_rgb(139, 92, 246),  // #8B5CF6 Press
             press_violet_bright: Color32::from_rgb(167, 139, 250),
-            danger_red: Color32::from_rgb(220, 62, 66),
+            danger_red: Color32::from_rgb(239, 68, 68),
 
-            title_bg: Color32::from_rgb(22, 25, 30),
-            sidebar_bg: Color32::from_rgb(24, 27, 33),
-            canvas_bg: Color32::from_rgb(19, 22, 27),
-            card_bg: Color32::from_rgb(31, 35, 42),
-            border: Color32::from_rgb(52, 58, 68),
-            divider: Color32::from_rgb(44, 50, 58),
-            btn_hover_bg: Color32::from_rgb(46, 52, 62),
-            btn_active_bg: Color32::from_rgb(76, 40, 22),
+            title_bg: Color32::from_rgb(18, 22, 32),        // #121620
+            sidebar_bg: Color32::from_rgb(18, 22, 32),      // #121620
+            canvas_bg: Color32::from_rgb(14, 17, 23),       // #0E1117
+            card_bg: Color32::from_rgb(21, 26, 37),         // #151A25
+            border: Color32::from_rgb(38, 48, 68),          // #263044
+            divider: Color32::from_rgb(31, 39, 56),         // #1F2738
+            btn_hover_bg: Color32::from_rgb(34, 41, 58),    // #22293A
+            btn_active_bg: Color32::from_rgb(52, 43, 29),
 
-            input_bg: Color32::from_rgb(22, 25, 30),
-            text_primary: Color32::from_rgb(240, 243, 248),
-            text_muted: Color32::from_rgb(158, 168, 182),
-            icon_stroke: Color32::from_rgb(218, 226, 236),
+            input_bg: Color32::from_rgb(26, 32, 46),        // #1A202E
+            text_primary: Color32::from_rgb(241, 245, 249), // #F1F5F9
+            text_muted: Color32::from_rgb(139, 149, 167),   // #8B95A7
+            icon_stroke: Color32::from_rgb(154, 164, 184),  // #9AA4B8
         }
     }
 
     pub fn dark_gray() -> Self {
         Self {
             dark: true,
-            accent: Color32::from_rgb(217, 78, 20),
-            accent_bright: Color32::from_rgb(253, 160, 84),
-            grid_green: Color32::from_rgb(33, 138, 82),
-            grid_green_bright: Color32::from_rgb(76, 208, 136),
-            write_blue: Color32::from_rgb(32, 102, 204),
-            write_blue_bright: Color32::from_rgb(112, 176, 255),
-            press_violet: Color32::from_rgb(124, 58, 237),
-            press_violet_bright: Color32::from_rgb(180, 154, 255),
-            danger_red: Color32::from_rgb(226, 74, 78),
+            accent: Color32::from_rgb(245, 158, 11),
+            accent_bright: Color32::from_rgb(251, 191, 36),
+            grid_green: Color32::from_rgb(16, 185, 129),
+            grid_green_bright: Color32::from_rgb(52, 211, 153),
+            write_blue: Color32::from_rgb(59, 130, 246),
+            write_blue_bright: Color32::from_rgb(96, 165, 250),
+            press_violet: Color32::from_rgb(139, 92, 246),
+            press_violet_bright: Color32::from_rgb(167, 139, 250),
+            danger_red: Color32::from_rgb(239, 68, 68),
 
-            title_bg: Color32::from_rgb(48, 52, 58),
-            sidebar_bg: Color32::from_rgb(54, 58, 66),
-            canvas_bg: Color32::from_rgb(44, 48, 55),
-            card_bg: Color32::from_rgb(62, 67, 76),
-            border: Color32::from_rgb(86, 93, 104),
-            divider: Color32::from_rgb(76, 82, 92),
-            btn_hover_bg: Color32::from_rgb(80, 87, 98),
-            btn_active_bg: Color32::from_rgb(104, 54, 28),
+            title_bg: Color32::from_rgb(34, 38, 46),
+            sidebar_bg: Color32::from_rgb(36, 40, 48),
+            canvas_bg: Color32::from_rgb(28, 32, 39),
+            card_bg: Color32::from_rgb(43, 48, 58),
+            border: Color32::from_rgb(66, 74, 88),
+            divider: Color32::from_rgb(56, 63, 76),
+            btn_hover_bg: Color32::from_rgb(58, 65, 78),
+            btn_active_bg: Color32::from_rgb(72, 58, 36),
 
-            input_bg: Color32::from_rgb(46, 50, 58),
-            text_primary: Color32::from_rgb(242, 245, 249),
-            text_muted: Color32::from_rgb(186, 194, 206),
-            icon_stroke: Color32::from_rgb(228, 234, 242),
+            input_bg: Color32::from_rgb(34, 39, 48),
+            text_primary: Color32::from_rgb(241, 245, 249),
+            text_muted: Color32::from_rgb(166, 175, 190),
+            icon_stroke: Color32::from_rgb(162, 172, 190),
         }
     }
 
+    /// Alabaster Bento Studio — Açık
     pub fn light() -> Self {
         Self {
             dark: false,
-            accent: Color32::from_rgb(194, 65, 12),
-            accent_bright: Color32::from_rgb(194, 65, 12),
-            grid_green: Color32::from_rgb(16, 124, 65),
-            grid_green_bright: Color32::from_rgb(16, 124, 65),
-            write_blue: Color32::from_rgb(24, 90, 189),
-            write_blue_bright: Color32::from_rgb(24, 90, 189),
-            press_violet: Color32::from_rgb(109, 40, 217),
-            press_violet_bright: Color32::from_rgb(109, 40, 217),
-            danger_red: Color32::from_rgb(196, 43, 28),
+            accent: Color32::from_rgb(234, 88, 12),         // #EA580C Forge Accent
+            accent_bright: Color32::from_rgb(234, 88, 12),  // #EA580C
+            grid_green: Color32::from_rgb(5, 150, 105),     // #059669 Grid
+            grid_green_bright: Color32::from_rgb(5, 150, 105),
+            write_blue: Color32::from_rgb(37, 99, 235),     // #2563EB Write
+            write_blue_bright: Color32::from_rgb(37, 99, 235),
+            press_violet: Color32::from_rgb(124, 58, 237),  // #7C3AED Press
+            press_violet_bright: Color32::from_rgb(124, 58, 237),
+            danger_red: Color32::from_rgb(220, 38, 38),
 
-            title_bg: Color32::from_rgb(194, 65, 12),
-            sidebar_bg: Color32::from_rgb(244, 246, 249),
-            canvas_bg: Color32::from_rgb(238, 241, 246),
-            card_bg: Color32::WHITE,
-            border: Color32::from_rgb(214, 221, 230),
-            divider: Color32::from_rgb(224, 229, 236),
-            btn_hover_bg: Color32::from_rgb(253, 237, 227),
-            btn_active_bg: Color32::from_rgb(254, 215, 192),
+            title_bg: Color32::from_rgb(248, 250, 252),     // #F8FAFC
+            sidebar_bg: Color32::from_rgb(248, 250, 252),   // #F8FAFC
+            canvas_bg: Color32::from_rgb(241, 245, 249),    // #F1F5F9
+            card_bg: Color32::from_rgb(255, 255, 255),      // #FFFFFF
+            border: Color32::from_rgb(216, 224, 236),       // #D8E0EC
+            divider: Color32::from_rgb(226, 232, 240),      // #E2E8F0
+            btn_hover_bg: Color32::from_rgb(233, 239, 247), // #E9EFF7
+            btn_active_bg: Color32::from_rgb(252, 232, 219),
 
-            input_bg: Color32::WHITE,
-            text_primary: Color32::from_rgb(24, 30, 38),
-            text_muted: Color32::from_rgb(90, 100, 114),
-            icon_stroke: Color32::from_rgb(48, 56, 68),
+            input_bg: Color32::from_rgb(244, 247, 251),     // #F4F7FB
+            text_primary: Color32::from_rgb(15, 23, 42),    // #0F172A
+            text_muted: Color32::from_rgb(71, 85, 105),     // #475569
+            icon_stroke: Color32::from_rgb(71, 85, 105),    // #475569
         }
     }
 
     pub fn white() -> Self {
         Self {
             dark: false,
-            accent: Color32::from_rgb(194, 65, 12),
-            accent_bright: Color32::from_rgb(194, 65, 12),
-            grid_green: Color32::from_rgb(16, 124, 65),
-            grid_green_bright: Color32::from_rgb(16, 124, 65),
-            write_blue: Color32::from_rgb(24, 90, 189),
-            write_blue_bright: Color32::from_rgb(24, 90, 189),
-            press_violet: Color32::from_rgb(109, 40, 217),
-            press_violet_bright: Color32::from_rgb(109, 40, 217),
-            danger_red: Color32::from_rgb(196, 43, 28),
+            accent: Color32::from_rgb(234, 88, 12),
+            accent_bright: Color32::from_rgb(234, 88, 12),
+            grid_green: Color32::from_rgb(5, 150, 105),
+            grid_green_bright: Color32::from_rgb(5, 150, 105),
+            write_blue: Color32::from_rgb(37, 99, 235),
+            write_blue_bright: Color32::from_rgb(37, 99, 235),
+            press_violet: Color32::from_rgb(124, 58, 237),
+            press_violet_bright: Color32::from_rgb(124, 58, 237),
+            danger_red: Color32::from_rgb(220, 38, 38),
 
-            title_bg: Color32::from_rgb(246, 248, 250),
-            sidebar_bg: Color32::from_rgb(250, 251, 253),
-            canvas_bg: Color32::from_rgb(245, 247, 250),
+            title_bg: Color32::from_rgb(252, 253, 254),
+            sidebar_bg: Color32::from_rgb(252, 253, 254),
+            canvas_bg: Color32::from_rgb(248, 250, 252),
             card_bg: Color32::WHITE,
-            border: Color32::from_rgb(222, 227, 234),
-            divider: Color32::from_rgb(232, 236, 242),
+            border: Color32::from_rgb(222, 228, 238),
+            divider: Color32::from_rgb(232, 237, 244),
             btn_hover_bg: Color32::from_rgb(241, 245, 249),
-            btn_active_bg: Color32::from_rgb(254, 226, 208),
+            btn_active_bg: Color32::from_rgb(253, 236, 224),
 
-            input_bg: Color32::WHITE,
-            text_primary: Color32::from_rgb(22, 26, 33),
-            text_muted: Color32::from_rgb(96, 106, 120),
-            icon_stroke: Color32::from_rgb(46, 56, 68),
+            input_bg: Color32::from_rgb(248, 250, 252),
+            text_primary: Color32::from_rgb(15, 23, 42),
+            text_muted: Color32::from_rgb(71, 85, 105),
+            icon_stroke: Color32::from_rgb(71, 85, 105),
         }
     }
 
     pub fn midnight() -> Self {
         Self {
             dark: true,
-            accent: Color32::from_rgb(234, 88, 12),
-            accent_bright: Color32::from_rgb(251, 146, 60),
-            grid_green: Color32::from_rgb(16, 148, 96),
+            accent: Color32::from_rgb(245, 158, 11),
+            accent_bright: Color32::from_rgb(251, 191, 36),
+            grid_green: Color32::from_rgb(16, 185, 129),
             grid_green_bright: Color32::from_rgb(52, 211, 153),
-            write_blue: Color32::from_rgb(37, 99, 235),
+            write_blue: Color32::from_rgb(59, 130, 246),
             write_blue_bright: Color32::from_rgb(96, 165, 250),
-            press_violet: Color32::from_rgb(124, 58, 237),
+            press_violet: Color32::from_rgb(139, 92, 246),
             press_violet_bright: Color32::from_rgb(167, 139, 250),
             danger_red: Color32::from_rgb(244, 63, 94),
 
-            title_bg: Color32::from_rgb(15, 23, 42),
-            sidebar_bg: Color32::from_rgb(17, 26, 47),
-            canvas_bg: Color32::from_rgb(12, 19, 36),
-            card_bg: Color32::from_rgb(23, 35, 58),
-            border: Color32::from_rgb(45, 64, 96),
-            divider: Color32::from_rgb(36, 52, 82),
-            btn_hover_bg: Color32::from_rgb(36, 54, 88),
-            btn_active_bg: Color32::from_rgb(86, 42, 24),
+            title_bg: Color32::from_rgb(13, 21, 38),
+            sidebar_bg: Color32::from_rgb(15, 24, 44),
+            canvas_bg: Color32::from_rgb(10, 16, 31),
+            card_bg: Color32::from_rgb(19, 30, 52),
+            border: Color32::from_rgb(41, 58, 90),
+            divider: Color32::from_rgb(31, 46, 74),
+            btn_hover_bg: Color32::from_rgb(30, 46, 76),
+            btn_active_bg: Color32::from_rgb(54, 46, 34),
 
-            input_bg: Color32::from_rgb(12, 19, 36),
+            input_bg: Color32::from_rgb(22, 35, 60),
             text_primary: Color32::from_rgb(241, 245, 249),
             text_muted: Color32::from_rgb(148, 165, 190),
-            icon_stroke: Color32::from_rgb(203, 215, 232),
+            icon_stroke: Color32::from_rgb(154, 168, 194),
         }
+    }
+
+    /// Aktif yan menü / satır hapı için ince ~%14 opaklıklı vurgu dolgusu.
+    pub fn active_pill_fill(&self) -> Color32 {
+        Color32::from_rgba_unmultiplied(self.accent.r(), self.accent.g(), self.accent.b(), 36)
+    }
+
+    /// Aktif yan menü / satır hapı için ~%50 opaklıklı ince 1px vurgu kenarlığı.
+    pub fn active_pill_border(&self) -> Color32 {
+        Color32::from_rgba_unmultiplied(self.accent.r(), self.accent.g(), self.accent.b(), 128)
+    }
+
+    /// Hover durumunda simge parlaklığı (koyuda `#F1F5F9`, açıkta `#0F172A`).
+    pub fn icon_hover(&self) -> Color32 {
+        self.text_primary
+    }
+
+    /// Tüm 5 temada aktif yan menü, bağlantı ve vurgu metinleri için WCAG AA (>= 4.5:1) rengi.
+    pub fn accent_text(&self) -> Color32 {
+        if self.dark {
+            self.accent_bright
+        } else {
+            Color32::from_rgb(154, 52, 18)
+        }
+    }
+
+    /// Tüm 5 temada yeşil durum rozetleri için WCAG AA (>= 4.5:1) ön plan rengi.
+    pub fn success_text(&self) -> Color32 {
+        if self.dark {
+            self.grid_green_bright
+        } else {
+            Color32::from_rgb(6, 95, 70)
+        }
+    }
+
+    /// Tüm 5 temada tehlike düğmeleri ve hata rozetleri için WCAG AA (>= 4.5:1) ön plan rengi.
+    pub fn danger_text(&self) -> Color32 {
+        if self.dark {
+            Color32::from_rgb(252, 165, 165)
+        } else {
+            Color32::from_rgb(185, 28, 28)
+        }
+    }
+}
+
+/// Dolgu renginin göreli parlaklığına göre en yüksek kontrastlı ön plan rengini seçer
+/// (ör. koyu mod `#F59E0B` kehribar veya `#10B981` zümrüt üzerinde `#0E1117` koyu mürekkep,
+/// koyu mavi/mor/turuncu üzerinde net beyaz).
+pub fn readable_on(bg: Color32) -> Color32 {
+    let lin = |c: u8| {
+        let s = c as f32 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lum = 0.2126 * lin(bg.r()) + 0.7152 * lin(bg.g()) + 0.0722 * lin(bg.b());
+    if lum > 0.34 {
+        Color32::from_rgb(14, 17, 23)
+    } else {
+        Color32::WHITE
     }
 }
 
@@ -315,8 +379,15 @@ pub fn apply_forge_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.window_fill = pal.card_bg;
     visuals.extreme_bg_color = pal.input_bg;
     visuals.faint_bg_color = pal.sidebar_bg;
-    visuals.selection.bg_fill = pal.accent;
-    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    visuals.selection.bg_fill = pal.btn_active_bg;
+    visuals.selection.stroke = Stroke::new(
+        1.0_f32,
+        if pal.dark {
+            pal.accent_bright
+        } else {
+            Color32::from_rgb(154, 52, 18)
+        },
+    );
 
     visuals.window_corner_radius = CornerRadius::same(10);
     visuals.menu_corner_radius = CornerRadius::same(8);
@@ -324,42 +395,31 @@ pub fn apply_forge_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.widgets.noninteractive.bg_fill = pal.card_bg;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
-
-    let (btn_idle, btn_border, btn_hover, btn_active) = if pal.dark {
-        (pal.sidebar_bg, pal.border, pal.btn_hover_bg, pal.btn_active_bg)
-    } else {
-        (
-            Color32::from_rgb(252, 253, 254),
-            Color32::from_rgb(206, 212, 220),
-            pal.btn_hover_bg,
-            pal.btn_active_bg,
-        )
-    };
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
     visuals.widgets.inactive.bg_fill = pal.input_bg;
-    visuals.widgets.inactive.weak_bg_fill = btn_idle;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, btn_border);
+    visuals.widgets.inactive.weak_bg_fill = pal.input_bg;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.hovered.bg_fill = btn_hover;
-    visuals.widgets.hovered.weak_bg_fill = btn_hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.accent_bright);
+    visuals.widgets.hovered.bg_fill = pal.btn_hover_bg;
+    visuals.widgets.hovered.weak_bg_fill = pal.btn_hover_bg;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.accent);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.active.bg_fill = btn_active;
-    visuals.widgets.active.weak_bg_fill = btn_active;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.accent_bright);
+    visuals.widgets.active.bg_fill = pal.btn_active_bg;
+    visuals.widgets.active.weak_bg_fill = pal.btn_active_bg;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.accent);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
-    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    visuals.widgets.active.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.open.bg_fill = btn_hover;
-    visuals.widgets.open.weak_bg_fill = btn_hover;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, pal.accent_bright);
+    visuals.widgets.open.bg_fill = pal.btn_hover_bg;
+    visuals.widgets.open.weak_bg_fill = pal.btn_hover_bg;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, pal.accent);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
-    visuals.widgets.open.corner_radius = CornerRadius::same(6);
+    visuals.widgets.open.corner_radius = CornerRadius::same(8);
 
     style.visuals = visuals;
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
@@ -375,39 +435,53 @@ pub fn fluent_primary_btn_colored(
 ) -> Response {
     let enabled = ui.is_enabled();
     let font = bold_font(12.0);
+    let fg_base = readable_on(bg);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
+        .layout_no_wrap(label.to_string(), font.clone(), fg_base);
     let w = (galley.size().x + 24.0).max(min_w);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    let dark = ui.visuals().dark_mode;
     let fill = if !enabled {
-        bg.gamma_multiply(0.45)
+        let (sr, sg, sb): (f32, f32, f32) = if dark {
+            (30.0, 36.0, 48.0)
+        } else {
+            (226.0, 232.0, 240.0)
+        };
+        let r = (bg.r() as f32 * 0.30 + sr * 0.70).round().clamp(0.0, 255.0) as u8;
+        let g = (bg.g() as f32 * 0.30 + sg * 0.70).round().clamp(0.0, 255.0) as u8;
+        let b = (bg.b() as f32 * 0.30 + sb * 0.70).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgb(r, g, b)
     } else if resp.is_pointer_button_down_on() {
-        bg.gamma_multiply(0.85)
+        Color32::from_rgb(
+            (bg.r() as f32 * 0.88).round().clamp(0.0, 255.0) as u8,
+            (bg.g() as f32 * 0.88).round().clamp(0.0, 255.0) as u8,
+            (bg.b() as f32 * 0.88).round().clamp(0.0, 255.0) as u8,
+        )
     } else if resp.hovered() {
         Color32::from_rgb(
-            bg.r().saturating_add(16),
-            bg.g().saturating_add(16),
-            bg.b().saturating_add(16),
+            bg.r().saturating_add(14),
+            bg.g().saturating_add(14),
+            bg.b().saturating_add(14),
         )
     } else {
         bg
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        font,
-        if enabled {
-            Color32::WHITE
+    let fg = if !enabled {
+        if dark {
+            Color32::from_rgb(180, 190, 206)
         } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 160)
-        },
-    );
+            Color32::from_rgb(71, 85, 105)
+        }
+    } else {
+        fg_base
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    ui.painter()
+        .text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
     resp
 }
 
@@ -430,14 +504,14 @@ pub fn fluent_secondary_btn(ui: &mut Ui, pal: &ForgePalette, label: &str, min_w:
         pal.input_bg
     };
     let border = if enabled && resp.hovered() {
-        pal.accent_bright
+        pal.accent
     } else {
         pal.border
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(6),
+        CornerRadius::same(8),
         Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
@@ -467,7 +541,7 @@ pub fn paint_badge(ui: &mut Ui, text: &str, bg: Color32, fg: Color32) -> Rect {
     rect
 }
 
-/// İnce çerçeveli klavye kısayol tuş başlığı (`Ctrl+1`, `Ctrl+2`, `Ctrl+3`).
+/// İnce hairline çerçeveli klavye kısayol tuş başlığı (`Ctrl+1`, `Ctrl+2`, `Ctrl+3`).
 pub fn paint_keycap(ui: &mut Ui, pal: &ForgePalette, text: &str) -> Rect {
     let font = bold_font(9.8);
     let galley = ui
@@ -476,7 +550,7 @@ pub fn paint_keycap(ui: &mut Ui, pal: &ForgePalette, text: &str) -> Rect {
     let sz = Vec2::new(galley.size().x + 12.0, 19.0);
     let (rect, _) = ui.allocate_exact_size(sz, Sense::hover());
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(5), pal.sidebar_bg);
+        .rect_filled(rect, CornerRadius::same(5), pal.input_bg);
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(5),
@@ -493,7 +567,7 @@ pub fn paint_keycap(ui: &mut Ui, pal: &ForgePalette, text: &str) -> Rect {
     rect
 }
 
-/// Modern Fluent geçiş anahtarı (toggle switch) — `CursorIcon::PointingHand` destekli.
+/// Modern Obsidian Bento geçiş anahtarı (toggle switch) — `CursorIcon::PointingHand` destekli.
 pub fn fluent_toggle_switch(
     ui: &mut Ui,
     pal: &ForgePalette,
@@ -539,7 +613,7 @@ pub fn fluent_toggle_switch(
             let track_border = if *value {
                 pal.accent
             } else if hovered {
-                pal.accent_bright
+                pal.accent
             } else {
                 pal.border
             };
@@ -558,7 +632,7 @@ pub fn fluent_toggle_switch(
                 rect.min.x + 10.0
             };
             let knob_col = if *value {
-                Color32::WHITE
+                readable_on(track_bg)
             } else {
                 pal.text_muted
             };

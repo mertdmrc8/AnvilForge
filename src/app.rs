@@ -51,7 +51,8 @@ use crate::recent::{
 use crate::settings::{sync_theme_to_installed_apps, ForgeSettings};
 use crate::theme::{
     apply_forge_theme, bold_font, fluent_primary_btn_colored, fluent_secondary_btn,
-    fluent_toggle_switch, paint_badge, paint_keycap, regular_font, ForgePalette, ThemeMode,
+    fluent_toggle_switch, paint_badge, paint_keycap, readable_on, regular_font, ForgePalette,
+    ThemeMode,
 };
 use crate::updater::{
     check_all_releases_async, cleanup_old_binary, download_and_install_async,
@@ -1594,8 +1595,8 @@ impl AnvilForgeApp {
             self.app_textures.clear();
             self.last_icon_ppp = ppp;
         }
-        let title_px = (20.0 * ppp).round().clamp(20.0, 64.0) as u32;
-        let card_px = (40.0 * ppp).round().clamp(40.0, 128.0) as u32;
+        let title_px = (22.0 * ppp).round().clamp(22.0, 66.0) as u32;
+        let card_px = (48.0 * ppp).round().clamp(48.0, 144.0) as u32;
         if self.forge_tex.is_none() {
             self.forge_tex =
                 load_png_texture_sized(ctx, "anvilforge_icon_tex", crate::FORGE_ICON_PNG, title_px);
@@ -1838,37 +1839,18 @@ impl AnvilForgeApp {
     }
 
     fn draw_top_bar(&mut self, ctx: &egui::Context, pal: &ForgePalette, screen_w: f32) {
-        let light_top = self.settings.theme.has_light_title_bar();
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        let top_icon_col = if pal.dark || light_top {
-            pal.icon_stroke
-        } else {
-            Color32::WHITE
-        };
-        let top_text_col = if pal.dark || light_top {
-            pal.text_primary
-        } else {
-            Color32::WHITE
-        };
-        let top_muted_col = if pal.dark || light_top {
-            pal.text_muted
-        } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 210)
-        };
+        let top_icon_col = pal.icon_stroke;
+        let top_hover_icon_col = pal.icon_hover();
+        let top_text_col = pal.text_primary;
+        let top_muted_col = pal.text_muted;
 
         egui::TopBottomPanel::top("anvilforge_top_bar")
             .exact_height(36.0)
             .frame(
                 Frame::new()
                     .fill(pal.title_bg)
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if pal.dark || light_top {
-                            pal.divider
-                        } else {
-                            Color32::from_rgba_unmultiplied(0, 0, 0, 30)
-                        },
-                    ))
+                    .stroke(Stroke::new(1.0_f32, pal.border))
                     .inner_margin(Margin {
                         left: 10,
                         right: 0,
@@ -1908,42 +1890,51 @@ impl AnvilForgeApp {
                     if screen_w >= 700.0 {
                         ui.add_space(12.0);
                         let (search_w, placeholder) = if screen_w >= 920.0 {
-                            (236.0, "Uygulama veya dosya ara...")
+                            (240.0, "Uygulama veya dosya ara...")
                         } else {
-                            (146.0, "Ara...")
+                            (148.0, "Ara...")
                         };
                         let (sr, sresp) =
                             ui.allocate_exact_size(Vec2::new(search_w, 24.0), Sense::click());
                         if sresp.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
-                        let search_bg = if pal.dark {
-                            Color32::from_rgba_unmultiplied(
-                                255,
-                                255,
-                                255,
-                                if sresp.hovered() { 22 } else { 12 },
-                            )
-                        } else if light_top {
-                            Color32::from_rgb(if sresp.hovered() { 230 } else { 238 }, 241, 246)
+                        let search_bg = if sresp.hovered() {
+                            pal.btn_hover_bg
                         } else {
-                            Color32::from_rgba_unmultiplied(
-                                255,
-                                255,
-                                255,
-                                if sresp.hovered() { 46 } else { 28 },
-                            )
+                            pal.input_bg
                         };
-                        ui.painter().rect_filled(sr, CornerRadius::same(12), search_bg);
+                        let search_border = if sresp.hovered() {
+                            pal.active_pill_border()
+                        } else {
+                            pal.border
+                        };
+                        ui.painter()
+                            .rect_filled(sr, CornerRadius::same(12), search_bg);
+                        ui.painter().rect_stroke(
+                            sr,
+                            CornerRadius::same(12),
+                            Stroke::new(1.0_f32, search_border),
+                            egui::StrokeKind::Inside,
+                        );
                         let icon_r = Rect::from_min_size(
-                            Pos2::new(sr.min.x + 8.0, sr.center().y - 6.0),
+                            Pos2::new(sr.min.x + 9.0, sr.center().y - 6.0),
                             Vec2::splat(12.0),
                         );
-                        paint_icon(ui.painter(), icon_r, Icon::Search, top_muted_col);
+                        paint_icon(
+                            ui.painter(),
+                            icon_r,
+                            Icon::Search,
+                            if sresp.hovered() {
+                                top_hover_icon_col
+                            } else {
+                                top_icon_col
+                            },
+                        );
                         let clip = ui.painter().with_clip_rect(
                             Rect::from_min_max(
                                 Pos2::new(icon_r.max.x + 5.0, sr.min.y),
-                                Pos2::new(sr.max.x - 42.0, sr.max.y),
+                                Pos2::new(sr.max.x - 44.0, sr.max.y),
                             )
                             .intersect(ui.clip_rect()),
                         );
@@ -1955,7 +1946,7 @@ impl AnvilForgeApp {
                             top_muted_col,
                         );
                         ui.painter().text(
-                            Pos2::new(sr.max.x - 8.0, sr.center().y),
+                            Pos2::new(sr.max.x - 9.0, sr.center().y),
                             Align2::RIGHT_CENTER,
                             "Ctrl+K",
                             regular_font(9.8),
@@ -1977,16 +1968,16 @@ impl AnvilForgeApp {
                             ui,
                             ctx,
                             top_icon_col,
-                            light_top,
+                            top_hover_icon_col,
+                            pal.btn_hover_bg,
                             is_maximized,
                         );
                         right_min_x = right_min_x.min(ctrls_r.min.x);
 
                         ui.add_space(4.0);
                         let (sep_r, _) =
-                            ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
-                        ui.painter()
-                            .rect_filled(sep_r, 0.0, top_icon_col.gamma_multiply(0.22));
+                            ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
+                        ui.painter().rect_filled(sep_r, 0.0, pal.border);
                         ui.add_space(4.0);
                         right_min_x = right_min_x.min(sep_r.min.x - 4.0);
 
@@ -1997,9 +1988,8 @@ impl AnvilForgeApp {
                         };
                         let r_th = top_bar_icon_btn(
                             ui,
+                            pal,
                             theme_icon,
-                            top_icon_col,
-                            light_top,
                             &format!(
                                 "Tema Değiştir (Şu an: {})",
                                 self.settings.theme.short_label_tr()
@@ -2013,9 +2003,8 @@ impl AnvilForgeApp {
 
                         let r_ref = top_bar_icon_btn(
                             ui,
+                            pal,
                             Icon::Refresh,
-                            top_icon_col,
-                            light_top,
                             "Uygulamaları ve güncellemeleri yenile (F5)",
                         );
                         right_min_x = right_min_x.min(r_ref.rect.min.x);
@@ -2026,9 +2015,8 @@ impl AnvilForgeApp {
 
                         let r_fb = top_bar_icon_btn(
                             ui,
+                            pal,
                             Icon::Bug,
-                            top_icon_col,
-                            light_top,
                             "Sorun Bildir / Geri Bildirim",
                         );
                         right_min_x = right_min_x.min(r_fb.rect.min.x);
@@ -2039,9 +2027,8 @@ impl AnvilForgeApp {
                         if screen_w < 700.0 && right_min_x - left_end_x >= 38.0 {
                             let r_s = top_bar_icon_btn(
                                 ui,
+                                pal,
                                 Icon::Search,
-                                top_icon_col,
-                                light_top,
                                 "Hızlı Arama (Ctrl+K)",
                             );
                             right_min_x = right_min_x.min(r_s.rect.min.x);
@@ -2061,17 +2048,10 @@ impl AnvilForgeApp {
                             let btn = egui::Button::new(
                                 egui::RichText::new(lbl)
                                     .font(bold_font(11.0))
-                                    .color(Color32::WHITE),
+                                    .color(readable_on(pal.accent)),
                             )
-                            .fill(if light_top || pal.dark {
-                                pal.accent
-                            } else {
-                                Color32::from_rgb(132, 42, 8)
-                            })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 50),
-                            ))
+                            .fill(pal.accent)
+                            .stroke(Stroke::NONE)
                             .corner_radius(CornerRadius::same(11));
                             let r = ui.add(btn);
                             right_min_x = right_min_x.min(r.rect.min.x);
@@ -2136,7 +2116,7 @@ impl AnvilForgeApp {
             .frame(
                 Frame::new()
                     .fill(pal.sidebar_bg)
-                    .stroke(Stroke::new(1.0_f32, pal.divider))
+                    .stroke(Stroke::new(1.0_f32, pal.border))
                     .inner_margin(Margin::symmetric(pad_x, 12)),
             )
             .show(ctx, |ui| {
@@ -2153,7 +2133,7 @@ impl AnvilForgeApp {
                             self.active_workspace_folder.is_none() && self.active_tab == tab;
                         let badge = match tab {
                             NavTab::Apps if upd_cnt > 0 => {
-                                Some((upd_cnt.to_string(), pal.accent, Color32::WHITE))
+                                Some((upd_cnt.to_string(), pal.accent, readable_on(pal.accent)))
                             }
                             NavTab::Recent if recent_cnt > 0 => {
                                 // Açık/Beyaz ve Koyu tüm temalarda yüksek kontrastlı rozet
@@ -2201,13 +2181,17 @@ impl AnvilForgeApp {
                         if add_resp.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             ui.painter()
-                                .rect_filled(add_r, CornerRadius::same(6), pal.btn_hover_bg);
+                                .rect_filled(add_r, CornerRadius::same(7), pal.btn_hover_bg);
                         }
                         paint_icon(
                             ui.painter(),
                             Rect::from_center_size(add_r.center(), Vec2::splat(14.0)),
                             Icon::Plus,
-                            pal.icon_stroke,
+                            if add_resp.hovered() {
+                                pal.icon_hover()
+                            } else {
+                                pal.icon_stroke
+                            },
                         );
                         if add_resp.on_hover_text("Klasör Sabitle...").clicked() {
                             pin_dialog_requested = true;
@@ -2235,22 +2219,19 @@ impl AnvilForgeApp {
                                         if is_sel {
                                             ui.painter().rect_filled(
                                                 r,
-                                                CornerRadius::same(6),
-                                                pal.btn_active_bg,
+                                                CornerRadius::same(8),
+                                                pal.active_pill_fill(),
                                             );
-                                            let pill = Rect::from_min_size(
-                                                Pos2::new(r.min.x + 2.0, r.center().y - 7.0),
-                                                Vec2::new(3.0, 14.0),
-                                            );
-                                            ui.painter().rect_filled(
-                                                pill,
-                                                CornerRadius::same(2),
-                                                pal.accent_bright,
+                                            ui.painter().rect_stroke(
+                                                r,
+                                                CornerRadius::same(8),
+                                                Stroke::new(1.0_f32, pal.active_pill_border()),
+                                                egui::StrokeKind::Inside,
                                             );
                                         } else if resp.hovered() {
                                             ui.painter().rect_filled(
                                                 r,
-                                                CornerRadius::same(6),
+                                                CornerRadius::same(8),
                                                 pal.btn_hover_bg,
                                             );
                                         }
@@ -2259,7 +2240,9 @@ impl AnvilForgeApp {
                                             Rect::from_center_size(r.center(), Vec2::splat(16.0)),
                                             Icon::Folder,
                                             if is_sel {
-                                                pal.accent_bright
+                                                pal.accent_text()
+                                            } else if resp.hovered() {
+                                                pal.icon_hover()
                                             } else {
                                                 pal.icon_stroke
                                             },
@@ -2383,22 +2366,19 @@ impl AnvilForgeApp {
                                             if is_sel {
                                                 ui.painter().rect_filled(
                                                     row_r,
-                                                    CornerRadius::same(6),
-                                                    pal.btn_active_bg,
+                                                    CornerRadius::same(8),
+                                                    pal.active_pill_fill(),
                                                 );
-                                                let pill = Rect::from_min_size(
-                                                    Pos2::new(row_r.min.x + 2.0, row_r.center().y - 7.0),
-                                                    Vec2::new(3.0, 14.0),
-                                                );
-                                                ui.painter().rect_filled(
-                                                    pill,
-                                                    CornerRadius::same(2),
-                                                    pal.accent_bright,
+                                                ui.painter().rect_stroke(
+                                                    row_r,
+                                                    CornerRadius::same(8),
+                                                    Stroke::new(1.0_f32, pal.active_pill_border()),
+                                                    egui::StrokeKind::Inside,
                                                 );
                                             } else if hovered {
                                                 ui.painter().rect_filled(
                                                     row_r,
-                                                    CornerRadius::same(6),
+                                                    CornerRadius::same(8),
                                                     pal.btn_hover_bg,
                                                 );
                                             }
@@ -2411,7 +2391,9 @@ impl AnvilForgeApp {
                                                 icon_r,
                                                 Icon::Folder,
                                                 if is_sel {
-                                                    pal.accent_bright
+                                                    pal.accent_text()
+                                                } else if hovered {
+                                                    pal.icon_hover()
                                                 } else {
                                                     pal.icon_stroke
                                                 },
@@ -2442,7 +2424,11 @@ impl AnvilForgeApp {
                                                 } else {
                                                     regular_font(11.5)
                                                 },
-                                                pal.text_primary,
+                                                if is_sel {
+                                                    pal.accent_text()
+                                                } else {
+                                                    pal.text_primary
+                                                },
                                             );
 
                                             if hovered {
@@ -2772,21 +2758,17 @@ impl AnvilForgeApp {
                         } else {
                             Color32::from_rgb(228, 246, 235)
                         },
-                        if pal.dark {
-                            pal.grid_green_bright
-                        } else {
-                            pal.grid_green
-                        },
+                        pal.success_text(),
                     );
                     if upd_cnt > 0 {
                         paint_badge(
                             ui,
                             &format!("{} Güncelleme Hazır", upd_cnt),
                             pal.accent,
-                            Color32::WHITE,
+                            readable_on(pal.accent),
                         );
                     } else {
-                        paint_badge(ui, "Güncel", pal.sidebar_bg, pal.text_muted);
+                        paint_badge(ui, "Güncel", pal.input_bg, pal.text_muted);
                     }
                 });
                 ui.add_space(4.0);
@@ -2958,11 +2940,11 @@ impl AnvilForgeApp {
                         pal.card_bg
                     };
                     ui.painter()
-                        .rect_filled(r, CornerRadius::same(9), fill);
+                        .rect_filled(r, CornerRadius::same(10), fill);
                     ui.painter().rect_stroke(
                         r,
-                        CornerRadius::same(9),
-                        Stroke::new(if hov { 1.5_f32 } else { 1.0_f32 }, if hov { brand } else { pal.border }),
+                        CornerRadius::same(10),
+                        Stroke::new(if hov { 1.2_f32 } else { 1.0_f32 }, if hov { brand } else { pal.border }),
                         egui::StrokeKind::Inside,
                     );
 
@@ -2970,14 +2952,13 @@ impl AnvilForgeApp {
                         Pos2::new(r.min.x + 8.0, r.min.y + 8.0),
                         Pos2::new(r.max.x - 8.0, r.min.y + 74.0),
                     );
-                    ui.painter().rect_filled(
+                    ui.painter()
+                        .rect_filled(stage_r, CornerRadius::same(6), pal.input_bg);
+                    ui.painter().rect_stroke(
                         stage_r,
                         CornerRadius::same(6),
-                        if pal.dark {
-                            Color32::from_rgb(20, 23, 30)
-                        } else {
-                            Color32::from_rgb(236, 240, 247)
-                        },
+                        Stroke::new(1.0_f32, pal.divider),
+                        egui::StrokeKind::Inside,
                     );
                     paint_template_mini_preview(ui.painter(), stage_r, tpl, brand);
 
@@ -3047,7 +3028,7 @@ impl AnvilForgeApp {
                     egui::Label::new(
                         egui::RichText::new("Tümünü Gör →")
                             .font(bold_font(11.5))
-                            .color(pal.accent_bright),
+                            .color(pal.accent_text()),
                     )
                     .sense(Sense::click()),
                 );
@@ -3118,6 +3099,20 @@ impl AnvilForgeApp {
             Stroke::new(1.0_f32, border_col),
             egui::StrokeKind::Inside,
         );
+        // İnce üst-kenar uygulama vurgu çizgisi (kart içi Bento göstergesi)
+        let top_accent = Rect::from_min_max(
+            Pos2::new(card_rect.min.x + 14.0, card_rect.min.y + 1.0),
+            Pos2::new(card_rect.max.x - 14.0, card_rect.min.y + 3.0),
+        );
+        ui.painter().rect_filled(
+            top_accent,
+            CornerRadius::same(1),
+            if hovered {
+                brand
+            } else {
+                Color32::from_rgba_unmultiplied(brand.r(), brand.g(), brand.b(), 165)
+            },
+        );
 
         let inner = card_rect.shrink(14.0);
         let header_h = 46.0_f32;
@@ -3176,6 +3171,21 @@ impl AnvilForgeApp {
             bold_font(15.0),
             pal.text_primary,
         );
+        let sub_avail_w = (header_rect.max.x - text_x).max(40.0);
+        let sub_font = regular_font(10.8);
+        let mut max_sub_chars = (sub_avail_w / 6.2).floor().max(8.0) as usize;
+        let mut tagline_disp = truncate_ellipsis(entry.id.tagline_tr(), max_sub_chars);
+        while max_sub_chars > 4
+            && ui
+                .painter()
+                .layout_no_wrap(tagline_disp.clone(), sub_font.clone(), pal.text_muted)
+                .size()
+                .x
+                > sub_avail_w
+        {
+            max_sub_chars -= 1;
+            tagline_disp = truncate_ellipsis(entry.id.tagline_tr(), max_sub_chars);
+        }
         let sub_clip = ui.painter().with_clip_rect(
             Rect::from_min_max(
                 Pos2::new(text_x, header_rect.min.y + 22.0),
@@ -3186,8 +3196,8 @@ impl AnvilForgeApp {
         sub_clip.text(
             Pos2::new(text_x, header_rect.min.y + 32.0),
             Align2::LEFT_CENTER,
-            entry.id.tagline_tr(),
-            regular_font(10.8),
+            tagline_disp,
+            sub_font,
             pal.text_muted,
         );
 
@@ -3213,22 +3223,18 @@ impl AnvilForgeApp {
                 brand_bright,
             )
         } else if entry.has_update() {
-            (pal.accent, Color32::WHITE)
+            (pal.accent, readable_on(pal.accent))
         } else if entry.installed.is_some() {
             (
                 if pal.dark {
-                    Color32::from_rgb(24, 52, 38)
+                    Color32::from_rgba_unmultiplied(16, 185, 129, 36)
                 } else {
                     Color32::from_rgb(228, 246, 235)
                 },
-                if pal.dark {
-                    pal.grid_green_bright
-                } else {
-                    pal.grid_green
-                },
+                pal.success_text(),
             )
         } else {
-            (pal.sidebar_bg, pal.text_muted)
+            (pal.input_bg, pal.text_muted)
         };
         paint_badge(&mut mid_child, &badge_text, badge_bg, badge_fg);
         mid_child.add_space(6.0);
@@ -3273,9 +3279,18 @@ impl AnvilForgeApp {
                     if fresp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         ui.painter()
-                            .rect_filled(fr, CornerRadius::same(6), pal.btn_hover_bg);
+                            .rect_filled(fr, CornerRadius::same(7), pal.btn_hover_bg);
                     }
-                    paint_icon(ui.painter(), fr.shrink(7.0), Icon::Folder, pal.icon_stroke);
+                    paint_icon(
+                        ui.painter(),
+                        fr.shrink(7.0),
+                        Icon::Folder,
+                        if fresp.hovered() {
+                            pal.icon_hover()
+                        } else {
+                            pal.icon_stroke
+                        },
+                    );
                     if fresp.on_hover_text("Kurulum klasörünü aç").clicked() {
                         *action_open_dir = Some(dir.to_path_buf());
                     }
@@ -3377,10 +3392,10 @@ impl AnvilForgeApp {
                                     if entry.has_update() {
                                         pal.accent
                                     } else {
-                                        pal.sidebar_bg
+                                        pal.input_bg
                                     },
                                     if entry.has_update() {
-                                        Color32::WHITE
+                                        readable_on(pal.accent)
                                     } else {
                                         pal.text_primary
                                     },
@@ -3432,7 +3447,7 @@ impl AnvilForgeApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                         for ext in entry.id.supported_extensions() {
-                            paint_badge(ui, &format!(".{}", ext), pal.sidebar_bg, pal.text_muted);
+                            paint_badge(ui, &format!(".{}", ext), pal.input_bg, pal.text_muted);
                         }
                     });
 
@@ -3499,12 +3514,12 @@ impl AnvilForgeApp {
                                         let btn = egui::Button::new(
                                             egui::RichText::new("Kaldır")
                                                 .font(regular_font(11.5))
-                                                .color(pal.danger_red),
+                                                .color(pal.danger_text()),
                                         )
                                         .fill(pal.input_bg)
                                         .stroke(Stroke::new(1.0_f32, pal.danger_red.gamma_multiply(0.55)))
-                                        .corner_radius(CornerRadius::same(6))
-                                        .min_size(Vec2::new(68.0, 28.0));
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(68.0, 30.0));
                                         let r = ui.add(btn);
                                         if r.hovered() {
                                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -3558,7 +3573,17 @@ impl AnvilForgeApp {
                         }
                     });
                 });
-            self.last_card_rects.push(card_resp.response.rect);
+            let card_r = card_resp.response.rect;
+            let top_accent = Rect::from_min_max(
+                Pos2::new(card_r.min.x + 14.0, card_r.min.y + 1.0),
+                Pos2::new(card_r.max.x - 14.0, card_r.min.y + 3.0),
+            );
+            ui.painter().rect_filled(
+                top_accent,
+                CornerRadius::same(1),
+                Color32::from_rgba_unmultiplied(brand.r(), brand.g(), brand.b(), 175),
+            );
+            self.last_card_rects.push(card_r);
             ui.add_space(10.0);
         }
     }
@@ -3616,12 +3641,12 @@ impl AnvilForgeApp {
                             regular_font(11.5)
                         })
                         .color(if active {
-                            Color32::WHITE
+                            readable_on(pal.accent)
                         } else {
                             pal.text_primary
                         }),
                 )
-                .fill(if active { pal.accent } else { pal.card_bg })
+                .fill(if active { pal.accent } else { pal.input_bg })
                 .stroke(Stroke::new(
                     1.0_f32,
                     if active { pal.accent } else { pal.border },
@@ -3776,21 +3801,18 @@ impl AnvilForgeApp {
                     if is_selected {
                         ui.painter().rect_filled(
                             row_rect,
-                            CornerRadius::same(6),
-                            pal.btn_active_bg,
+                            CornerRadius::same(8),
+                            pal.active_pill_fill(),
                         );
-                        let accent_bar = Rect::from_min_size(
-                            Pos2::new(row_rect.min.x + 1.0, row_rect.min.y + 8.0),
-                            Vec2::new(3.0, row_rect.height() - 16.0),
-                        );
-                        ui.painter().rect_filled(
-                            accent_bar,
-                            CornerRadius::same(2),
-                            pal.accent_bright,
+                        ui.painter().rect_stroke(
+                            row_rect,
+                            CornerRadius::same(8),
+                            Stroke::new(1.0_f32, pal.active_pill_border()),
+                            egui::StrokeKind::Inside,
                         );
                     } else if row_hovered {
                         ui.painter()
-                            .rect_filled(row_rect, CornerRadius::same(6), pal.btn_hover_bg);
+                            .rect_filled(row_rect, CornerRadius::same(8), pal.btn_hover_bg);
                     }
                     if row_resp.hovered()
                         || remove_resp.hovered()
@@ -3816,7 +3838,7 @@ impl AnvilForgeApp {
                         Align2::CENTER_CENTER,
                         item.app.short_badge(),
                         bold_font(10.2),
-                        Color32::WHITE,
+                        readable_on(badge_col),
                     );
 
                     let text_left = badge_r.max.x + 10.0;
@@ -3868,28 +3890,34 @@ impl AnvilForgeApp {
 
                     if pin_resp.hovered() {
                         ui.painter()
-                            .rect_filled(r_pin, CornerRadius::same(5), pal.card_bg);
+                            .rect_filled(r_pin, CornerRadius::same(6), pal.card_bg);
                     }
                     paint_icon(
                         ui.painter(),
                         r_pin.shrink(5.0),
                         if item.pinned { Icon::PinFilled } else { Icon::Pin },
                         if item.pinned {
-                            pal.accent_bright
+                            pal.accent
+                        } else if pin_resp.hovered() {
+                            pal.icon_hover()
                         } else {
-                            pal.text_muted
+                            pal.icon_stroke
                         },
                     );
 
                     if folder_resp.hovered() {
                         ui.painter()
-                            .rect_filled(r_folder, CornerRadius::same(5), pal.card_bg);
+                            .rect_filled(r_folder, CornerRadius::same(6), pal.card_bg);
                     }
                     paint_icon(
                         ui.painter(),
                         r_folder.shrink(5.0),
                         Icon::Folder,
-                        pal.icon_stroke,
+                        if folder_resp.hovered() {
+                            pal.icon_hover()
+                        } else {
+                            pal.icon_stroke
+                        },
                     );
 
                     if remove_resp.hovered() {
@@ -4026,14 +4054,14 @@ impl AnvilForgeApp {
                                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
                             let bg = if selected {
-                                pal.btn_active_bg
+                                pal.active_pill_fill()
                             } else if resp.hovered() {
                                 pal.btn_hover_bg
                             } else {
                                 pal.input_bg
                             };
                             let stroke = if selected {
-                                Stroke::new(1.5_f32, pal.accent_bright)
+                                Stroke::new(1.2_f32, pal.active_pill_border())
                             } else {
                                 Stroke::new(1.0_f32, pal.border)
                             };
@@ -4263,11 +4291,7 @@ impl AnvilForgeApp {
                                 } else {
                                     Color32::from_rgb(254, 226, 226)
                                 },
-                                if pal.dark {
-                                    Color32::from_rgb(254, 202, 202)
-                                } else {
-                                    pal.danger_red
-                                },
+                                pal.danger_text(),
                             )
                         } else {
                             (
@@ -4276,11 +4300,7 @@ impl AnvilForgeApp {
                                 } else {
                                     Color32::from_rgb(228, 246, 235)
                                 },
-                                if pal.dark {
-                                    pal.grid_green_bright
-                                } else {
-                                    pal.grid_green
-                                },
+                                pal.success_text(),
                             )
                         };
                         paint_badge(ui, status_txt, bg, fg);
@@ -4358,11 +4378,7 @@ impl AnvilForgeApp {
                                 } else {
                                     Color32::from_rgb(254, 226, 226)
                                 },
-                                if pal.dark {
-                                    Color32::from_rgb(254, 202, 202)
-                                } else {
-                                    pal.danger_red
-                                },
+                                pal.danger_text(),
                             )
                         } else {
                             (
@@ -4371,11 +4387,7 @@ impl AnvilForgeApp {
                                 } else {
                                     Color32::from_rgb(228, 246, 235)
                                 },
-                                if pal.dark {
-                                    pal.grid_green_bright
-                                } else {
-                                    pal.grid_green
-                                },
+                                pal.success_text(),
                             )
                         };
                         paint_badge(ui, status_txt, bg, fg);
@@ -4409,9 +4421,9 @@ impl AnvilForgeApp {
                         .unwrap_or(false);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(5.0, 3.0);
-                        paint_badge(ui, id.name(), brand, Color32::WHITE);
+                        paint_badge(ui, id.name(), brand, readable_on(brand));
                         for ext in default_extensions_for_app(id) {
-                            paint_badge(ui, ext, pal.sidebar_bg, pal.text_muted);
+                            paint_badge(ui, ext, pal.input_bg, pal.text_muted);
                         }
                         if !is_inst {
                             ui.label(
@@ -4579,7 +4591,7 @@ impl AnvilForgeApp {
                 ui.label(
                     egui::RichText::new(format!("Anvil Forge v{}", CURRENT_VERSION))
                         .font(bold_font(13.0))
-                        .color(pal.accent_bright),
+                        .color(pal.accent_text()),
                 );
                 ui.add(
                     egui::Label::new(
@@ -4597,7 +4609,7 @@ impl AnvilForgeApp {
                     ui.label(
                         egui::RichText::new(format!("Durum: {}", busy_msg))
                             .font(bold_font(11.5))
-                            .color(pal.accent_bright),
+                            .color(pal.accent_text()),
                     );
                 }
                 ui.add_space(8.0);
@@ -4705,7 +4717,7 @@ impl AnvilForgeApp {
                                 ui.painter(),
                                 Rect::from_center_size(ic_r.center(), Vec2::splat(13.0)),
                                 Icon::Download,
-                                Color32::WHITE,
+                                readable_on(pal.accent),
                             );
                             ui.allocate_ui_with_layout(
                                 Vec2::new(narrow_text_w, 0.0),
@@ -4759,7 +4771,7 @@ impl AnvilForgeApp {
                             ui.painter(),
                             Rect::from_center_size(ic_r.center(), Vec2::splat(13.0)),
                             Icon::Download,
-                            Color32::WHITE,
+                            readable_on(pal.accent),
                         );
                         ui.allocate_ui_with_layout(
                             Vec2::new(text_w, 0.0),
@@ -4911,18 +4923,16 @@ impl AnvilForgeApp {
                                 },
                                 None,
                             ),
-                            BatchItemState::Installing => (pal.accent, Color32::WHITE, None),
+                            BatchItemState::Installing => {
+                                (pal.accent, readable_on(pal.accent), None)
+                            }
                             BatchItemState::Updated => (
                                 if pal.dark {
                                     Color32::from_rgb(22, 54, 38)
                                 } else {
                                     Color32::from_rgb(220, 252, 231)
                                 },
-                                if pal.dark {
-                                    pal.grid_green_bright
-                                } else {
-                                    pal.grid_green
-                                },
+                                pal.success_text(),
                                 None,
                             ),
                             BatchItemState::Error(err) => (
@@ -4931,11 +4941,7 @@ impl AnvilForgeApp {
                                 } else {
                                     Color32::from_rgb(254, 226, 226)
                                 },
-                                if pal.dark {
-                                    Color32::from_rgb(254, 202, 202)
-                                } else {
-                                    pal.danger_red
-                                },
+                                pal.danger_text(),
                                 Some(err.as_str()),
                             ),
                         };
@@ -5069,12 +5075,12 @@ impl AnvilForgeApp {
                             regular_font(11.5)
                         })
                         .color(if active {
-                            Color32::WHITE
+                            readable_on(pal.accent)
                         } else {
                             pal.text_primary
                         }),
                 )
-                .fill(if active { pal.accent } else { pal.card_bg })
+                .fill(if active { pal.accent } else { pal.input_bg })
                 .stroke(Stroke::new(
                     1.0_f32,
                     if active { pal.accent } else { pal.border },
@@ -5207,20 +5213,20 @@ impl AnvilForgeApp {
                     let row_hovered =
                         row_resp.hovered() || folder_resp.hovered() || pin_resp.hovered();
                     if is_selected {
-                        ui.painter()
-                            .rect_filled(row_rect, CornerRadius::same(6), pal.btn_active_bg);
-                        let accent_bar = Rect::from_min_size(
-                            Pos2::new(row_rect.min.x + 1.0, row_rect.min.y + 8.0),
-                            Vec2::new(3.0, row_rect.height() - 16.0),
-                        );
                         ui.painter().rect_filled(
-                            accent_bar,
-                            CornerRadius::same(2),
-                            pal.accent_bright,
+                            row_rect,
+                            CornerRadius::same(8),
+                            pal.active_pill_fill(),
+                        );
+                        ui.painter().rect_stroke(
+                            row_rect,
+                            CornerRadius::same(8),
+                            Stroke::new(1.0_f32, pal.active_pill_border()),
+                            egui::StrokeKind::Inside,
                         );
                     } else if row_hovered {
                         ui.painter()
-                            .rect_filled(row_rect, CornerRadius::same(6), pal.btn_hover_bg);
+                            .rect_filled(row_rect, CornerRadius::same(8), pal.btn_hover_bg);
                     }
                     if row_hovered {
                         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -5242,7 +5248,7 @@ impl AnvilForgeApp {
                         Align2::CENTER_CENTER,
                         item.app.short_badge(),
                         bold_font(10.2),
-                        Color32::WHITE,
+                        readable_on(badge_col),
                     );
 
                     let text_left = badge_r.max.x + 10.0;
@@ -5290,7 +5296,7 @@ impl AnvilForgeApp {
 
                     if pin_resp.hovered() {
                         ui.painter()
-                            .rect_filled(r_pin, CornerRadius::same(5), pal.card_bg);
+                            .rect_filled(r_pin, CornerRadius::same(6), pal.card_bg);
                     }
                     paint_icon(
                         ui.painter(),
@@ -5301,21 +5307,27 @@ impl AnvilForgeApp {
                             Icon::Pin
                         },
                         if is_pinned_file {
-                            pal.accent_bright
+                            pal.accent
+                        } else if pin_resp.hovered() {
+                            pal.icon_hover()
                         } else {
-                            pal.text_muted
+                            pal.icon_stroke
                         },
                     );
 
                     if folder_resp.hovered() {
                         ui.painter()
-                            .rect_filled(r_folder, CornerRadius::same(5), pal.card_bg);
+                            .rect_filled(r_folder, CornerRadius::same(6), pal.card_bg);
                     }
                     paint_icon(
                         ui.painter(),
                         r_folder.shrink(5.0),
                         Icon::Folder,
-                        pal.icon_stroke,
+                        if folder_resp.hovered() {
+                            pal.icon_hover()
+                        } else {
+                            pal.icon_stroke
+                        },
                     );
 
                     let pin_clicked = pin_resp
@@ -5529,7 +5541,7 @@ impl AnvilForgeApp {
         // Yarı saydam arka plan perdesi (dışarı tıklanınca kapatır)
         let mut close_backdrop = false;
         egui::Area::new(Id::new("anvilforge_cmd_backdrop"))
-            .order(Order::Foreground)
+            .order(Order::Middle)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (bg_r, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
@@ -5616,12 +5628,12 @@ impl AnvilForgeApp {
                             .id_salt("anvilforge_cmd_results")
                             .max_height(list_max_h)
                             .show(ui, |ui| {
-                                ui.set_width(inner_w);
+                                let row_w = (inner_w - 12.0).max(220.0);
+                                ui.set_width(row_w);
                                 ui.spacing_mut().item_spacing.y = 2.0;
 
                                 for (idx, entry) in filtered.iter().enumerate() {
                                     let sel = idx == self.command_selected;
-                                    let row_w = (ui.available_width() - 4.0).max(220.0);
                                     let (r, bresp) = ui.allocate_exact_size(
                                         Vec2::new(row_w, 40.0),
                                         Sense::click(),
@@ -5635,33 +5647,30 @@ impl AnvilForgeApp {
                                     if sel && key_navigated {
                                         bresp.scroll_to_me(Some(egui::Align::Center));
                                     }
-                                    if sel || bresp.hovered() {
+                                    if sel {
                                         ui.painter().rect_filled(
                                             r,
-                                            CornerRadius::same(7),
-                                            if sel {
-                                                pal.btn_active_bg
-                                            } else {
-                                                pal.btn_hover_bg
-                                            },
+                                            CornerRadius::same(8),
+                                            pal.active_pill_fill(),
                                         );
-                                    }
-                                    if sel {
-                                        let pill = Rect::from_min_size(
-                                            Pos2::new(r.min.x + 2.0, r.center().y - 9.0),
-                                            Vec2::new(3.0, 18.0),
+                                        ui.painter().rect_stroke(
+                                            r,
+                                            CornerRadius::same(8),
+                                            Stroke::new(1.0_f32, pal.active_pill_border()),
+                                            egui::StrokeKind::Inside,
                                         );
+                                    } else if bresp.hovered() {
                                         ui.painter().rect_filled(
-                                            pill,
-                                            CornerRadius::same(2),
-                                            pal.accent_bright,
+                                            r,
+                                            CornerRadius::same(8),
+                                            pal.btn_hover_bg,
                                         );
                                     }
 
                                     // Sağda kategori rozeti hapı
                                     let badge_txt = entry.category.badge_tr();
                                     let (badge_bg, badge_fg) = match entry.category {
-                                        PaletteCategory::App => (pal.accent, Color32::WHITE),
+                                        PaletteCategory::App => (pal.accent, readable_on(pal.accent)),
                                         PaletteCategory::Template => (
                                             if pal.dark {
                                                 Color32::from_rgb(26, 48, 82)
@@ -5680,11 +5689,7 @@ impl AnvilForgeApp {
                                             } else {
                                                 Color32::from_rgb(220, 252, 231)
                                             },
-                                            if pal.dark {
-                                                pal.grid_green_bright
-                                            } else {
-                                                pal.grid_green
-                                            },
+                                            pal.success_text(),
                                         ),
                                         PaletteCategory::PinnedFolder
                                         | PaletteCategory::PinnedFolderFile => (
@@ -5871,7 +5876,7 @@ impl AnvilForgeApp {
             .exact_width(310.0)
             .frame(
                 Frame::new()
-                    .fill(pal.sidebar_bg)
+                    .fill(pal.card_bg)
                     .stroke(Stroke::new(1.0_f32, pal.border))
                     .inner_margin(Margin::same(14)),
             )
@@ -6037,15 +6042,10 @@ impl AnvilForgeApp {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
             if let Some(app) = info.target_app {
-                paint_badge(ui, app.name(), brand, Color32::WHITE);
+                paint_badge(ui, app.name(), brand, readable_on(brand));
             }
             for badge in &info.summary_badges {
-                paint_badge(
-                    ui,
-                    badge,
-                    if compact { pal.sidebar_bg } else { pal.card_bg },
-                    pal.text_primary,
-                );
+                paint_badge(ui, badge, pal.input_bg, pal.text_primary);
             }
         });
 
@@ -6230,11 +6230,7 @@ impl AnvilForgeApp {
                 } else {
                     Color32::from_rgb(228, 246, 235)
                 };
-                let ok_fg = if pal.dark {
-                    pal.grid_green_bright
-                } else {
-                    pal.grid_green
-                };
+                let ok_fg = pal.success_text();
 
                 let cols: usize = if inner_w >= 680.0 { 2 } else { 1 };
                 let gap = 8.0_f32;
@@ -6259,7 +6255,7 @@ impl AnvilForgeApp {
                                     ui.set_width((pill_w - 22.0).max(160.0));
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                                        paint_badge(ui, &fp.name, brand, Color32::WHITE);
+                                        paint_badge(ui, &fp.name, brand, readable_on(brand));
                                         let size_lbl = if fp.installed && fp.binary_bytes > 0 {
                                             format_bytes_tr(fp.binary_bytes)
                                         } else {
@@ -6320,11 +6316,7 @@ impl AnvilForgeApp {
                                 } else {
                                     Color32::from_rgb(254, 226, 226)
                                 },
-                                if pal.dark {
-                                    Color32::from_rgb(254, 202, 202)
-                                } else {
-                                    pal.danger_red
-                                },
+                                pal.danger_text(),
                             )
                         } else {
                             (ok_bg, ok_fg)
@@ -6397,9 +6389,9 @@ impl AnvilForgeApp {
             )
         };
         let (live_badge_bg, live_badge_fg) = if pal.dark {
-            (Color32::from_rgb(24, 52, 38), pal.grid_green_bright)
+            (Color32::from_rgb(24, 52, 38), pal.success_text())
         } else {
-            (Color32::from_rgb(228, 246, 235), pal.grid_green)
+            (Color32::from_rgb(228, 246, 235), pal.success_text())
         };
 
         let border_col = if is_live {
@@ -6447,19 +6439,24 @@ impl AnvilForgeApp {
                             .font(bold_font(12.8))
                             .color(pal.text_primary),
                     );
-                    paint_badge(ui, "AnvilGrid", pal.grid_green, Color32::WHITE);
+                    paint_badge(ui, "AnvilGrid", pal.grid_green, readable_on(pal.grid_green));
                     ui.label(
                         egui::RichText::new("→")
                             .font(bold_font(11.0))
                             .color(pal.text_muted),
                     );
-                    paint_badge(ui, "AnvilWrite", pal.write_blue, Color32::WHITE);
+                    paint_badge(ui, "AnvilWrite", pal.write_blue, readable_on(pal.write_blue));
                     ui.label(
                         egui::RichText::new("→")
                             .font(bold_font(11.0))
                             .color(pal.text_muted),
                     );
-                    paint_badge(ui, "AnvilPress", pal.press_violet, Color32::WHITE);
+                    paint_badge(
+                        ui,
+                        "AnvilPress",
+                        pal.press_violet,
+                        readable_on(pal.press_violet),
+                    );
 
                     if has_snapshot {
                         let badge_label = session_state.badge_label_tr();
@@ -6504,7 +6501,7 @@ impl AnvilForgeApp {
                         }
                         let qrange = br.qualified_range();
                         if !qrange.is_empty() {
-                            paint_badge(ui, &qrange, pal.sidebar_bg, pal.accent_bright);
+                            paint_badge(ui, &qrange, pal.sidebar_bg, pal.accent_text());
                         }
                         if br.row_count > 0 || br.col_count > 0 {
                             paint_badge(
@@ -6529,9 +6526,9 @@ impl AnvilForgeApp {
                         ui.add_space(6.0);
                         let vis_cols = br.preview_col_count().max(1);
                         let prev_resp = Frame::new()
-                            .fill(pal.sidebar_bg)
+                            .fill(pal.input_bg)
                             .stroke(Stroke::new(1.0_f32, pal.border))
-                            .corner_radius(CornerRadius::same(7))
+                            .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::symmetric(8, 6))
                             .show(ui, |ui| {
                                 let table_w = (inner_w - 18.0).max(160.0);
@@ -6718,20 +6715,20 @@ impl AnvilForgeApp {
                             pal.input_bg
                         };
                         let stroke_col = if btn_resp.hovered() {
-                            pal.danger_red
+                            pal.danger_text()
                         } else {
                             pal.border
                         };
                         let fg_col = if btn_resp.hovered() {
-                            pal.danger_red
+                            pal.danger_text()
                         } else {
                             pal.text_primary
                         };
                         ui.painter()
-                            .rect_filled(btn_r, CornerRadius::same(6), fill);
+                            .rect_filled(btn_r, CornerRadius::same(8), fill);
                         ui.painter().rect_stroke(
                             btn_r,
-                            CornerRadius::same(6),
+                            CornerRadius::same(8),
                             Stroke::new(1.0_f32, stroke_col),
                             egui::StrokeKind::Inside,
                         );
@@ -6785,7 +6782,7 @@ impl AnvilForgeApp {
 
         // Yarı saydam arka plan perdesi
         egui::Area::new(Id::new("anvilforge_feedback_backdrop"))
-            .order(Order::Foreground)
+            .order(Order::Middle)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (bg_r, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
@@ -6903,7 +6900,7 @@ impl AnvilForgeApp {
                                                     regular_font(11.5)
                                                 })
                                                 .color(if active {
-                                                    Color32::WHITE
+                                                    readable_on(app_col)
                                                 } else {
                                                     pal.text_primary
                                                 }),
@@ -6945,7 +6942,7 @@ impl AnvilForgeApp {
                                                     regular_font(11.2)
                                                 })
                                                 .color(if active {
-                                                    Color32::WHITE
+                                                    readable_on(pal.accent)
                                                 } else {
                                                     pal.text_primary
                                                 }),
@@ -7051,11 +7048,7 @@ impl AnvilForgeApp {
                                             } else {
                                                 Color32::from_rgb(254, 226, 226)
                                             },
-                                            if pal.dark {
-                                                Color32::from_rgb(254, 202, 202)
-                                            } else {
-                                                pal.danger_red
-                                            },
+                                            pal.danger_text(),
                                         )
                                     } else {
                                         (
@@ -7064,11 +7057,7 @@ impl AnvilForgeApp {
                                             } else {
                                                 Color32::from_rgb(228, 246, 235)
                                             },
-                                            if pal.dark {
-                                                pal.grid_green_bright
-                                            } else {
-                                                pal.grid_green
-                                            },
+                                            pal.success_text(),
                                         )
                                     };
                                     Frame::new()
@@ -7205,11 +7194,12 @@ impl AnvilForgeApp {
         );
         let box_w = (screen.width() - 48.0).clamp(260.0, 380.0);
         let box_r = Rect::from_center_size(screen.center(), Vec2::new(box_w, 88.0));
+        let fg = readable_on(box_bg);
         painter.rect_filled(box_r, CornerRadius::same(12), box_bg);
         painter.rect_stroke(
             box_r,
             CornerRadius::same(12),
-            Stroke::new(2.0_f32, Color32::WHITE),
+            Stroke::new(1.5_f32, fg),
             egui::StrokeKind::Inside,
         );
         painter.text(
@@ -7217,7 +7207,7 @@ impl AnvilForgeApp {
             Align2::CENTER_CENTER,
             label,
             bold_font(14.0),
-            Color32::WHITE,
+            fg,
         );
     }
 }
@@ -7240,22 +7230,22 @@ pub fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
 
 fn top_bar_icon_btn(
     ui: &mut Ui,
+    pal: &ForgePalette,
     icon: Icon,
-    color: Color32,
-    light_top: bool,
     tooltip: &str,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        let hover_bg = if light_top {
-            Color32::from_rgba_unmultiplied(15, 23, 42, 16)
-        } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 26)
-        };
-        ui.painter().rect_filled(rect, CornerRadius::same(5), hover_bg);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(7), pal.btn_hover_bg);
     }
-    paint_icon(ui.painter(), rect.shrink(6.0), icon, color);
+    let ic_col = if resp.hovered() {
+        pal.icon_hover()
+    } else {
+        pal.icon_stroke
+    };
+    paint_icon(ui.painter(), rect.shrink(6.0), icon, ic_col);
     resp.on_hover_text(tooltip)
 }
 
@@ -7270,35 +7260,35 @@ fn sidebar_nav_item(
 ) -> egui::Response {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::click());
-    if resp.hovered() {
+    let hovered = resp.hovered();
+    if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if selected {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(7), pal.btn_active_bg);
-        let pill = Rect::from_min_size(
-            Pos2::new(rect.min.x + 2.0, rect.center().y - 9.0),
-            Vec2::new(3.0, 18.0),
+            .rect_filled(rect, CornerRadius::same(8), pal.active_pill_fill());
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0_f32, pal.active_pill_border()),
+            egui::StrokeKind::Inside,
         );
+    } else if hovered {
         ui.painter()
-            .rect_filled(pill, CornerRadius::same(2), pal.accent_bright);
-    } else if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(7), pal.btn_hover_bg);
+            .rect_filled(rect, CornerRadius::same(8), pal.btn_hover_bg);
     }
 
+    let ic_col = if selected {
+        pal.accent_text()
+    } else if hovered {
+        pal.icon_hover()
+    } else {
+        pal.icon_stroke
+    };
+
     if icon_rail {
-        let icon_r = Rect::from_center_size(rect.center(), Vec2::splat(18.0));
-        paint_icon(
-            ui.painter(),
-            icon_r,
-            icon,
-            if selected {
-                pal.accent_bright
-            } else {
-                pal.icon_stroke
-            },
-        );
+        let icon_r = Rect::from_center_size(rect.center(), Vec2::splat(17.0));
+        paint_icon(ui.painter(), icon_r, icon, ic_col);
         if let Some((_, bg, _)) = badge {
             ui.painter()
                 .circle_filled(Pos2::new(rect.max.x - 8.0, rect.min.y + 9.0), 3.5, bg);
@@ -7309,16 +7299,7 @@ fn sidebar_nav_item(
             Pos2::new(rect.min.x + 12.0, rect.center().y - 8.0),
             Vec2::splat(16.0),
         );
-        paint_icon(
-            ui.painter(),
-            icon_r,
-            icon,
-            if selected {
-                pal.accent_bright
-            } else {
-                pal.icon_stroke
-            },
-        );
+        paint_icon(ui.painter(), icon_r, icon, ic_col);
 
         let text_max_x = if badge.is_some() {
             rect.max.x - 36.0
@@ -7341,7 +7322,11 @@ fn sidebar_nav_item(
             } else {
                 regular_font(12.2)
             },
-            pal.text_primary,
+            if selected {
+                pal.accent_text()
+            } else {
+                pal.text_primary
+            },
         );
 
         if let Some((txt, bg, fg)) = badge {

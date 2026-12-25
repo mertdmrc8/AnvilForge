@@ -438,23 +438,19 @@ pub fn sync_window_frame(
     }
 }
 
-/// Sağ üst Fluent pencere kontrol düğmeleri (`−` Simge Durumu, `□`/`❐` Ekranı Kapla/Önceki Boyut, `×` Kapat).
+/// Sağ üst Linear / SF Hairline pencere kontrol düğmeleri (`−` Simge Durumu, `□`/`❐` Ekranı Kapla/Önceki Boyut, `×` Kapat).
 pub fn draw_window_control_buttons(
     ui: &mut Ui,
     ctx: &egui::Context,
     icon_col: Color32,
-    light_top: bool,
+    hover_icon_col: Color32,
+    hover_bg: Color32,
     is_maximized: bool,
 ) -> Rect {
     let prev_spacing = ui.spacing().item_spacing.x;
     ui.spacing_mut().item_spacing.x = 0.0;
     let btn_sz = Vec2::new(38.0, 36.0);
-    let hover_neutral = if light_top {
-        Color32::from_rgba_unmultiplied(15, 23, 42, 18)
-    } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 26)
-    };
-    let close_red = Color32::from_rgb(196, 43, 28);
+    let close_red = Color32::from_rgb(220, 38, 38);
 
     // 1. Kapat (`×`)
     let (r_close, resp_close) = ui.allocate_exact_size(btn_sz, Sense::click());
@@ -468,7 +464,7 @@ pub fn draw_window_control_buttons(
     } else {
         icon_col
     };
-    let x_st = Stroke::new(1.3_f32, x_col);
+    let x_st = Stroke::new(1.38_f32, x_col);
     ui.painter()
         .line_segment([Pos2::new(cc.x - 4.5, cc.y - 4.5), Pos2::new(cc.x + 4.5, cc.y + 4.5)], x_st);
     ui.painter()
@@ -480,15 +476,20 @@ pub fn draw_window_control_buttons(
     // 2. Ekranı Kapla / Önceki Boyut (`□` / `❐`)
     let (r_max, resp_max) = ui.allocate_exact_size(btn_sz, Sense::click());
     if resp_max.hovered() {
-        ui.painter().rect_filled(r_max, 0.0, hover_neutral);
+        ui.painter().rect_filled(r_max, 0.0, hover_bg);
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let mc = r_max.center();
-    let m_st = Stroke::new(1.2_f32, icon_col);
+    let m_col = if resp_max.hovered() {
+        hover_icon_col
+    } else {
+        icon_col
+    };
+    let m_st = Stroke::new(1.35_f32, m_col);
     if is_maximized {
         let front = Rect::from_center_size(Pos2::new(mc.x - 1.0, mc.y + 1.0), Vec2::splat(7.5));
         ui.painter()
-            .rect_stroke(front, 0.0, m_st, egui::StrokeKind::Inside);
+            .rect_stroke(front, 1.0, m_st, egui::StrokeKind::Inside);
         ui.painter().line_segment(
             [
                 Pos2::new(front.min.x + 2.0, front.min.y - 2.0),
@@ -506,7 +507,7 @@ pub fn draw_window_control_buttons(
     } else {
         let sq = Rect::from_center_size(mc, Vec2::splat(9.0));
         ui.painter()
-            .rect_stroke(sq, 0.0, m_st, egui::StrokeKind::Inside);
+            .rect_stroke(sq, 1.0, m_st, egui::StrokeKind::Inside);
     }
     let max_tip = if is_maximized {
         "Önceki Boyut"
@@ -520,13 +521,18 @@ pub fn draw_window_control_buttons(
     // 3. Simge Durumuna Küçült (`−`)
     let (r_min, resp_min) = ui.allocate_exact_size(btn_sz, Sense::click());
     if resp_min.hovered() {
-        ui.painter().rect_filled(r_min, 0.0, hover_neutral);
+        ui.painter().rect_filled(r_min, 0.0, hover_bg);
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let nc = r_min.center();
+    let min_col = if resp_min.hovered() {
+        hover_icon_col
+    } else {
+        icon_col
+    };
     ui.painter().line_segment(
         [Pos2::new(nc.x - 5.0, nc.y), Pos2::new(nc.x + 5.0, nc.y)],
-        Stroke::new(1.25_f32, icon_col),
+        Stroke::new(1.38_f32, min_col),
     );
     if resp_min.on_hover_text("Simge Durumuna Küçült").clicked() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));

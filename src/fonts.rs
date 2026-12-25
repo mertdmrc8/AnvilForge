@@ -1,5 +1,5 @@
-//! Keskin Türkçe destekli Windows sistem yazı tipleri (`Segoe UI` + `Segoe UI Semibold`
-//! + Windows 11 `Segoe Fluent Icons`) ve sıfır ek yükle tam-piksel çizim ayarları.
+//! Keskin Türkçe destekli Windows sistem yazı tipleri (`Segoe UI` + `Segoe UI Semibold`)
+//! ve sıfır ek yükle tam-piksel çizim ayarları.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,16 +17,8 @@ pub const FORGE_DEFAULT_FONT_OPTIONS: &[(&str, &str)] = &[
     ("Tahoma", "tahoma.ttf"),
 ];
 
-fn fluent_flag_id() -> Id {
-    Id::new("anvilforge_fluent_icons_loaded")
-}
-
 fn preview_flag_id() -> Id {
     Id::new("anvilforge_preview_fonts_loaded")
-}
-
-pub fn has_fluent_icons(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(fluent_flag_id()).unwrap_or(false))
 }
 
 /// Ayarlar sekmesi açıldığında 8 ortak belge yazı tipini bu `egui::Context` için tembel (lazy) yükler —
@@ -133,27 +125,7 @@ fn init_fonts_internal(ctx: &egui::Context, include_previews: bool) {
             .push("ui_symbol".to_string());
     }
 
-    // Windows 11 Segoe Fluent Icons (yedek: Windows 10 Segoe MDL2 Assets)
-    let mut loaded_icons = false;
-    for name in ["SegoeIcons.ttf", "segmdl2.ttf"] {
-        let p = fonts_dir.join(name);
-        if let Ok(bytes) = std::fs::read(&p) {
-            if bytes.len() > 4096 {
-                defs.font_data.insert(
-                    "fluent_icons".to_string(),
-                    Arc::new(FontData::from_owned(bytes)),
-                );
-                defs.families.insert(
-                    FontFamily::Name("fluent_icons".into()),
-                    vec!["fluent_icons".to_string()],
-                );
-                loaded_icons = true;
-                break;
-            }
-        }
-    }
     ctx.data_mut(|d| {
-        d.insert_temp(fluent_flag_id(), loaded_icons);
         d.insert_temp(preview_flag_id(), include_previews);
     });
 

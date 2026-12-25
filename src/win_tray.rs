@@ -95,6 +95,7 @@ mod imp {
 
     const IMAGE_ICON: u32 = 1;
     const LR_DEFAULTSIZE: u32 = 0x0040;
+    const LR_LOADFROMFILE: u32 = 0x0010;
 
     const CMD_SHOW: usize = 1001;
     const CMD_GRID: usize = 1002;
@@ -862,6 +863,17 @@ mod imp {
                     && small != 0
                 {
                     return small;
+                }
+                // 3. Yan klasördeki `anvilforge.ico` dosyası yedeği
+                if let Some(dir) = exe.parent() {
+                    let ico = dir.join("anvilforge.ico");
+                    if ico.is_file() {
+                        let wp = to_wide(&ico.to_string_lossy());
+                        let fh = LoadImageW(0, wp.as_ptr(), IMAGE_ICON, 16, 16, LR_LOADFROMFILE);
+                        if fh != 0 {
+                            return fh;
+                        }
+                    }
                 }
             }
             0

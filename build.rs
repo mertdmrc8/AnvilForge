@@ -9,6 +9,9 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=installer/anvilforge.ico");
     println!("cargo:rerun-if-changed=assets/anvilforge_icon.png");
+    println!("cargo:rerun-if-changed=assets/anvilgrid_icon.png");
+    println!("cargo:rerun-if-changed=assets/anvilwrite_icon.png");
+    println!("cargo:rerun-if-changed=assets/anvilpress_icon.png");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {

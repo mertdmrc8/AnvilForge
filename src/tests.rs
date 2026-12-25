@@ -1838,7 +1838,7 @@ fn test_v170_file_preview_diagnostics_cache_clean_and_autostart() {
 
 #[test]
 fn test_v180_bridge_live_vs_previous_session_preview_and_clear() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.4");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.0");
 
     let forbidden = [
         "anvil office suite",
@@ -2075,7 +2075,7 @@ fn test_v182_round5_security_utf8_pdf_cache_and_shortcuts() {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.4");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.0");
 
     let tmp = tempfile::tempdir().unwrap();
 
@@ -2511,7 +2511,7 @@ fn test_v182_round5_security_utf8_pdf_cache_and_shortcuts() {
 
 #[test]
 fn test_v183_round6_path_key_atomic_corrupt_bak_and_encoded_url_cap() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.4");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.0");
 
     // ---------------------------------------------------------------------
     // 1. P1 #3: Windows NTFS değişmez `normalize_path_key`
@@ -2667,7 +2667,7 @@ fn test_v184_round7_transactional_restore_updater_security_and_previews() {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.8.4");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.0");
     let tmp = tempfile::tempdir().unwrap();
 
     // ---------------------------------------------------------------------
@@ -3150,11 +3150,304 @@ fn test_v184_round7_transactional_restore_updater_security_and_previews() {
         "Yeni indirilen dosya silinmemeli!"
     );
     assert!(stale_exe.exists());
-    assert_eq!(
-        cleanup_stale_installers_in(&dl_cleanup_dir, Duration::ZERO),
-        1,
+    assert!(
+        cleanup_stale_installers_in(&dl_cleanup_dir, Duration::ZERO) == 1,
         "Eskimiş *_setup_*.exe dosyası temizlenmeli!"
     );
     assert!(!stale_exe.exists());
     assert!(unrelated.exists(), "İlgisiz dosya silinmemeli!");
+}
+
+#[test]
+fn test_v190_obsidian_bento_dark_and_light_palette_icons_and_headless_ui() {
+    use egui::Color32;
+
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.0");
+
+    // 1. Exact Obsidian Bento (Dark) palette tokens
+    let dark = ForgePalette::for_mode(ThemeMode::Dark);
+    assert!(dark.dark);
+    assert_eq!(dark.canvas_bg, Color32::from_rgb(14, 17, 23));
+    assert_eq!(dark.title_bg, Color32::from_rgb(18, 22, 32));
+    assert_eq!(dark.sidebar_bg, Color32::from_rgb(18, 22, 32));
+    assert_eq!(dark.card_bg, Color32::from_rgb(21, 26, 37));
+    assert_eq!(dark.input_bg, Color32::from_rgb(26, 32, 46));
+    assert_eq!(dark.btn_hover_bg, Color32::from_rgb(34, 41, 58));
+    assert_eq!(dark.border, Color32::from_rgb(38, 48, 68));
+    assert_eq!(dark.text_primary, Color32::from_rgb(241, 245, 249));
+    assert_eq!(dark.text_muted, Color32::from_rgb(139, 149, 167));
+    assert_eq!(dark.icon_stroke, Color32::from_rgb(154, 164, 184));
+    assert_eq!(dark.accent, Color32::from_rgb(245, 158, 11));
+    assert_eq!(dark.grid_green, Color32::from_rgb(16, 185, 129));
+    assert_eq!(dark.write_blue, Color32::from_rgb(59, 130, 246));
+    assert_eq!(dark.press_violet, Color32::from_rgb(139, 92, 246));
+
+    // 2. Exact Alabaster Bento (Light) palette tokens
+    let light = ForgePalette::for_mode(ThemeMode::Light);
+    assert!(!light.dark);
+    assert!(ThemeMode::Light.has_light_title_bar());
+    assert_eq!(light.canvas_bg, Color32::from_rgb(241, 245, 249));
+    assert_eq!(light.title_bg, Color32::from_rgb(248, 250, 252));
+    assert_eq!(light.sidebar_bg, Color32::from_rgb(248, 250, 252));
+    assert_eq!(light.card_bg, Color32::from_rgb(255, 255, 255));
+    assert_eq!(light.input_bg, Color32::from_rgb(244, 247, 251));
+    assert_eq!(light.btn_hover_bg, Color32::from_rgb(233, 239, 247));
+    assert_eq!(light.border, Color32::from_rgb(216, 224, 236));
+    assert_eq!(light.text_primary, Color32::from_rgb(15, 23, 42));
+    assert_eq!(light.text_muted, Color32::from_rgb(71, 85, 105));
+    assert_eq!(light.icon_stroke, Color32::from_rgb(71, 85, 105));
+    assert_eq!(light.accent, Color32::from_rgb(234, 88, 12));
+    assert_eq!(light.grid_green, Color32::from_rgb(5, 150, 105));
+    assert_eq!(light.write_blue, Color32::from_rgb(37, 99, 235));
+    assert_eq!(light.press_violet, Color32::from_rgb(124, 58, 237));
+
+    // 3. Readable foreground contrast on Obsidian & Alabaster accents
+    assert_eq!(crate::theme::readable_on(dark.accent), Color32::from_rgb(14, 17, 23));
+    assert_eq!(crate::theme::readable_on(dark.grid_green), Color32::from_rgb(14, 17, 23));
+    assert_eq!(crate::theme::readable_on(dark.write_blue), Color32::WHITE);
+    assert_eq!(crate::theme::readable_on(dark.press_violet), Color32::WHITE);
+    assert_eq!(crate::theme::readable_on(light.accent), Color32::WHITE);
+    assert_eq!(crate::theme::readable_on(light.grid_green), Color32::WHITE);
+    assert_eq!(crate::theme::readable_on(light.write_blue), Color32::WHITE);
+    assert_eq!(crate::theme::readable_on(light.press_violet), Color32::WHITE);
+
+    // 4. installer/anvilforge.ico header check (valid ICO magic: 00 00 01 00)
+    let ico_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("installer")
+        .join("anvilforge.ico");
+    let ico_bytes = std::fs::read(&ico_path).expect("installer/anvilforge.ico okunabilmeli");
+    assert!(ico_bytes.len() > 1024, "anvilforge.ico çok küçük: {}", ico_bytes.len());
+    assert_eq!(&ico_bytes[0..4], &[0x00, 0x00, 0x01, 0x00], "Geçersiz ICO başlığı!");
+
+    // 5. Headless UI verification: BOTH Dark & Light Obsidian Bento across narrow (860×620),
+    //    desktop (1366×820), and wide (1440×900) viewports & all 4 nav tabs + drawers + modals
+    let ctx = egui::Context::default();
+    let mut app = AnvilForgeApp::new(&ctx);
+    let tmp = tempfile::tempdir().unwrap();
+    let sample_doc = tmp.path().join("Obsidian_Bento_Rapor_2026.txt");
+    std::fs::write(&sample_doc, "Anvil Forge v1.9.0 Obsidian Bento Studio doğrulama metni.\nİkinci satır.").unwrap();
+
+    app.recent_files = vec![
+        RecentFileEntry {
+            path: sample_doc.clone(),
+            file_name: "Obsidian_Bento_Rapor_2026.txt".into(),
+            folder_display: tmp.path().to_string_lossy().to_string(),
+            app: AppId::AnvilWrite,
+            pinned: true,
+            exists: true,
+            size_bytes: Some(12_800),
+            modified_secs: Some(1_766_565_000),
+        },
+        RecentFileEntry {
+            path: tmp.path().join("Bento_Butce_2026.xlsx"),
+            file_name: "Bento_Butce_2026.xlsx".into(),
+            folder_display: tmp.path().to_string_lossy().to_string(),
+            app: AppId::AnvilGrid,
+            pinned: false,
+            exists: true,
+            size_bytes: Some(98_400),
+            modified_secs: Some(1_766_564_000),
+        },
+        RecentFileEntry {
+            path: tmp.path().join("Katalog_Sunum.pdf"),
+            file_name: "Katalog_Sunum.pdf".into(),
+            folder_display: tmp.path().to_string_lossy().to_string(),
+            app: AppId::AnvilPress,
+            pinned: false,
+            exists: true,
+            size_bytes: Some(320_000),
+            modified_secs: Some(1_766_563_000),
+        },
+    ];
+    app.select_file_for_preview(sample_doc);
+
+    for &mode in &[ThemeMode::Dark, ThemeMode::Light] {
+        app.settings.theme = mode;
+        for vp in [
+            Vec2::new(860.0, 620.0),
+            Vec2::new(1366.0, 820.0),
+            Vec2::new(1440.0, 900.0),
+        ] {
+            for &tab in NavTab::ALL {
+                app.active_tab = tab;
+                app.active_workspace_folder = None;
+                run_frame(&mut app, &ctx, vp, vec![]);
+
+                let (l, r) = app.last_top_bar_bounds;
+                assert!(
+                    l <= r + 1.0,
+                    "Üst bar çakıştı! mode={:?} vp={:?} tab={:?} l={} r={}",
+                    mode,
+                    vp,
+                    tab,
+                    l,
+                    r
+                );
+
+                for (i, c1) in app.last_card_rects.iter().enumerate() {
+                    assert!(
+                        c1.max.x <= vp.x + 2.0,
+                        "Kart taştı! mode={:?} vp={:?} tab={:?} rect={:?}",
+                        mode,
+                        vp,
+                        tab,
+                        c1
+                    );
+                    for c2 in app.last_card_rects.iter().skip(i + 1) {
+                        assert!(
+                            !c1.shrink(1.0).intersects(c2.shrink(1.0)),
+                            "Kartlar çakıştı! mode={:?} vp={:?} tab={:?} {:?} vs {:?}",
+                            mode,
+                            vp,
+                            tab,
+                            c1,
+                            c2
+                        );
+                    }
+                }
+
+                for row in &app.last_recent_row_rects {
+                    assert!(row.max.x <= vp.x + 2.0);
+                    assert!((row.height() - 46.0).abs() <= 1.0);
+                }
+
+                if matches!(tab, NavTab::Home | NavTab::Recent) {
+                    let drawer_r = app
+                        .last_preview_drawer_rect
+                        .expect("Önizleme çekmecesi görünür olmalı!");
+                    assert!(
+                        drawer_r.min.x >= 0.0 && drawer_r.max.x <= vp.x + 2.0,
+                        "Önizleme çekmecesi taştı! mode={:?} vp={:?} tab={:?} rect={:?}",
+                        mode,
+                        vp,
+                        tab,
+                        drawer_r
+                    );
+                }
+            }
+
+            // Ctrl+K Palette zero-overflow check in both Dark & Light
+            app.command_palette_open = true;
+            run_frame(&mut app, &ctx, vp, vec![]);
+            let pal_r = app
+                .last_palette_rect
+                .expect("Ctrl+K komut paleti çizilmeli!");
+            assert!(pal_r.min.x >= 0.0 && pal_r.max.x <= vp.x + 2.0);
+            app.command_palette_open = false;
+        }
+    }
+}
+
+#[test]
+fn test_v190_qa_wcag_aa_semantic_helpers_and_selection_focus_contrast_all_themes() {
+    use egui::Color32;
+
+    fn rel_lum(c: Color32) -> f64 {
+        let lin = |ch: u8| {
+            let s = ch as f64 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    }
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let la = rel_lum(a);
+        let lb = rel_lum(b);
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+    fn blend_over(fg: Color32, bg: Color32) -> Color32 {
+        let a = fg.a() as f32 / 255.0;
+        let inv = 1.0 - a;
+        Color32::from_rgb(
+            (fg.r() as f32 * a + bg.r() as f32 * inv).round() as u8,
+            (fg.g() as f32 * a + bg.g() as f32 * inv).round() as u8,
+            (fg.b() as f32 * a + bg.b() as f32 * inv).round() as u8,
+        )
+    }
+
+    let ctx = egui::Context::default();
+
+    for &mode in ThemeMode::ALL {
+        let pal = ForgePalette::for_mode(mode);
+        crate::theme::apply_forge_theme(&ctx, mode);
+        let style = ctx.style();
+
+        // 1. apply_forge_theme TextEdit focus border & selection highlight contrast
+        assert_eq!(style.visuals.selection.bg_fill, pal.btn_active_bg);
+        assert_eq!(style.visuals.selection.stroke.color, pal.accent_text());
+        let sel_text_cr = contrast(style.visuals.selection.bg_fill, pal.text_primary);
+        assert!(
+            sel_text_cr >= 10.0,
+            "{:?} seçili metin kontrastı yetersiz: {:.2}",
+            mode,
+            sel_text_cr
+        );
+        let focus_ring_cr = contrast(style.visuals.selection.stroke.color, pal.input_bg);
+        assert!(
+            focus_ring_cr >= 4.5,
+            "{:?} odak çerçevesi (selection.stroke) kontrastı yetersiz: {:.2}",
+            mode,
+            focus_ring_cr
+        );
+
+        // 2. accent_text WCAG AA >= 4.5:1 on card_bg, sidebar_bg, canvas_bg, and active pill
+        let active_pill_eff = blend_over(pal.active_pill_fill(), pal.sidebar_bg);
+        for (surf_name, surf) in [
+            ("card_bg", pal.card_bg),
+            ("sidebar_bg", pal.sidebar_bg),
+            ("canvas_bg", pal.canvas_bg),
+            ("active_pill", active_pill_eff),
+        ] {
+            let cr = contrast(pal.accent_text(), surf);
+            assert!(
+                cr >= 4.5,
+                "{:?} accent_text {} üzerinde WCAG AA altında: {:.2}",
+                mode,
+                surf_name,
+                cr
+            );
+        }
+
+        // 3. success_text WCAG AA >= 4.5:1 on green status badge surfaces & card_bg
+        let green_badge_bg = if pal.dark {
+            Color32::from_rgb(24, 52, 38)
+        } else {
+            Color32::from_rgb(228, 246, 235)
+        };
+        for (surf_name, surf) in [("green_badge_bg", green_badge_bg), ("card_bg", pal.card_bg)] {
+            let cr = contrast(pal.success_text(), surf);
+            assert!(
+                cr >= 4.5,
+                "{:?} success_text {} üzerinde WCAG AA altında: {:.2}",
+                mode,
+                surf_name,
+                cr
+            );
+        }
+
+        // 4. danger_text WCAG AA >= 4.5:1 on input_bg, btn_hover_bg, card_bg, and error badge bg
+        let err_badge_bg = if pal.dark {
+            Color32::from_rgb(72, 24, 28)
+        } else {
+            Color32::from_rgb(254, 226, 226)
+        };
+        for (surf_name, surf) in [
+            ("input_bg", pal.input_bg),
+            ("btn_hover_bg", pal.btn_hover_bg),
+            ("card_bg", pal.card_bg),
+            ("err_badge_bg", err_badge_bg),
+        ] {
+            let cr = contrast(pal.danger_text(), surf);
+            assert!(
+                cr >= 4.5,
+                "{:?} danger_text {} üzerinde WCAG AA altında: {:.2}",
+                mode,
+                surf_name,
+                cr
+            );
+        }
+    }
 }
