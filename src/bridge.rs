@@ -342,14 +342,18 @@ pub fn format_bridge_timestamp(raw: &str) -> String {
         }
     }
 
-    // 2. Saf Unix zaman damgası (saniye veya milisaniye)
+    // 2. Saf Unix zaman damgası (saniye, milisaniye, mikrosaniye veya nanosaniye)
     if let Ok(num) = s.parse::<u64>() {
-        let secs = if num >= 1_000_000_000_000 {
+        let secs = if num >= 1_000_000_000_000_000_000 {
+            num / 1_000_000_000
+        } else if num >= 1_000_000_000_000_000 {
+            num / 1_000_000
+        } else if num >= 1_000_000_000_000 {
             num / 1000
         } else {
             num
         };
-        if secs > 0 {
+        if secs > 0 && secs <= 4_102_444_800 {
             return format_unix_secs_tr(secs);
         }
     }

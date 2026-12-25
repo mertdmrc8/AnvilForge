@@ -328,6 +328,15 @@ impl ForgePalette {
         }
     }
 
+    /// Tüm 5 temada mavi bilgi / şablon / indirme rozetleri için WCAG AA (>= 4.5:1) ön plan rengi.
+    pub fn info_text(&self) -> Color32 {
+        if self.dark {
+            self.write_blue_bright
+        } else {
+            Color32::from_rgb(29, 78, 216)
+        }
+    }
+
     /// Tüm 5 temada tehlike düğmeleri ve hata rozetleri için WCAG AA (>= 4.5:1) ön plan rengi.
     pub fn danger_text(&self) -> Color32 {
         if self.dark {
@@ -472,9 +481,9 @@ pub fn fluent_primary_btn_colored(
     };
     let fg = if !enabled {
         if dark {
-            Color32::from_rgb(180, 190, 206)
+            Color32::from_rgb(196, 205, 220)
         } else {
-            Color32::from_rgb(71, 85, 105)
+            Color32::from_rgb(51, 65, 85)
         }
     } else {
         fg_base

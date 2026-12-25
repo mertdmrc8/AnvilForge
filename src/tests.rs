@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, Vec2};
 
-use crate::app::{truncate_ellipsis, AnvilForgeApp, NavTab, PaletteCategory};
+use crate::app::{truncate_ellipsis, AnvilForgeApp, DroppedItemKind, NavTab, PaletteAction, PaletteCategory};
 use crate::bridge::{
     clear_grid_bridge_at, format_bridge_timestamp, is_anvilgrid_running, parse_grid_bridge_json,
     read_grid_bridge_summary_from, BridgeSessionState, UNNAMED_WORKBOOK_TR,
@@ -31,9 +31,15 @@ use crate::preview::{
     strip_basic_rtf,
 };
 use crate::profile_sync::{
-    export_profile_zip_from, import_profile_zip_into, import_profile_zip_into_with_preserved,
-    validate_archive_entry_path, PreservedForgeLocalSettings, ProfileManifest, ProfileRoots,
-    MAX_PROFILE_FILE_BYTES, PROFILE_FORMAT_VERSION,
+    create_auto_restore_point_in, export_profile_zip_from, import_profile_zip_into,
+    import_profile_zip_into_with_preserved, list_restore_points_in,
+    maybe_create_scheduled_restore_point, validate_archive_entry_path, PreservedForgeLocalSettings,
+    ProfileManifest, ProfileRoots, MAX_AUTO_RESTORE_POINTS, MAX_PROFILE_FILE_BYTES,
+    PROFILE_FORMAT_VERSION, WEEKLY_BACKUP_INTERVAL_SECS,
+};
+use crate::project_pack::{
+    create_project_pack, validate_project_pack_name, PACK_DOCX_NAME, PACK_PDF_SUBDIR,
+    PACK_XLSX_NAME,
 };
 use crate::recent::{
     collect_recent_files_from_sources, filter_recent_entries, remove_recent_from_sources,
@@ -43,10 +49,12 @@ use crate::recent::{
 use crate::settings::{patch_theme_in_json_file, ForgeSettings};
 use crate::theme::{ForgePalette, ThemeMode};
 use crate::updater::{
-    cleanup_stale_installers_in, stream_verified_installer_to_file,
+    build_offline_release_notes, cleanup_stale_installers_in, parse_release_notes_markdown,
+    stream_verified_installer_to_file, validate_github_api_release_url,
     validate_installer_download_url, validate_release_page_url, BatchItemState, ForgeBgEvent,
-    UpdateTarget,
+    ReleaseNoteBlock, ReleaseNotesData, UpdateTarget,
 };
+use crate::win_tray::{build_tray_pinned_menu_items, CMD_PINNED_BASE, MAX_TRAY_PINNED_FILES};
 
 fn run_frame(app: &mut AnvilForgeApp, ctx: &egui::Context, size: Vec2, events: Vec<Event>) {
     let input = RawInput {
@@ -1838,7 +1846,7 @@ fn test_v170_file_preview_diagnostics_cache_clean_and_autostart() {
 
 #[test]
 fn test_v180_bridge_live_vs_previous_session_preview_and_clear() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.1");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.0");
 
     let forbidden = [
         "anvil office suite",
@@ -2026,7 +2034,7 @@ fn test_v182_round5_security_utf8_pdf_cache_and_shortcuts() {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.1");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.0");
 
     let tmp = tempfile::tempdir().unwrap();
 
@@ -2462,7 +2470,7 @@ fn test_v182_round5_security_utf8_pdf_cache_and_shortcuts() {
 
 #[test]
 fn test_v183_round6_path_key_atomic_corrupt_bak_and_encoded_url_cap() {
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.1");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.0");
 
     // ---------------------------------------------------------------------
     // 1. P1 #3: Windows NTFS değişmez `normalize_path_key`
@@ -2618,7 +2626,7 @@ fn test_v184_round7_transactional_restore_updater_security_and_previews() {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.1");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.0");
     let tmp = tempfile::tempdir().unwrap();
 
     // ---------------------------------------------------------------------
@@ -3113,7 +3121,7 @@ fn test_v184_round7_transactional_restore_updater_security_and_previews() {
 fn test_v190_obsidian_bento_dark_and_light_palette_icons_and_headless_ui() {
     use egui::Color32;
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.9.1");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.0");
 
     // 1. Exact Obsidian Bento (Dark) palette tokens
     let dark = ForgePalette::for_mode(ThemeMode::Dark);
@@ -3399,6 +3407,708 @@ fn test_v190_qa_wcag_aa_semantic_helpers_and_selection_focus_contrast_all_themes
                 surf_name,
                 cr
             );
+        }
+
+        // 5. info_text WCAG AA >= 4.5:1 on template & download blue badge backgrounds
+        let info_badge_bg = if pal.dark {
+            Color32::from_rgb(26, 48, 82)
+        } else {
+            Color32::from_rgb(219, 234, 254)
+        };
+        let dl_badge_bg = if pal.dark {
+            Color32::from_rgb(28, 44, 72)
+        } else {
+            Color32::from_rgb(219, 234, 254)
+        };
+        for (surf_name, surf) in [("template_pill", info_badge_bg), ("download_pill", dl_badge_bg)]
+        {
+            let cr = contrast(pal.info_text(), surf);
+            assert!(
+                cr >= 4.5,
+                "{:?} info_text {} üzerinde WCAG AA altında: {:.2}",
+                mode,
+                surf_name,
+                cr
+            );
+        }
+
+        // 6. Disabled primary button WCAG AA >= 4.5:1 across all 4 brand colors
+        let (sr, sg, sb): (f32, f32, f32) = if pal.dark {
+            (30.0, 36.0, 48.0)
+        } else {
+            (226.0, 232.0, 240.0)
+        };
+        let dis_fg = if pal.dark {
+            Color32::from_rgb(196, 205, 220)
+        } else {
+            Color32::from_rgb(51, 65, 85)
+        };
+        for (bname, bg) in [
+            ("accent", pal.accent),
+            ("grid_green", pal.grid_green),
+            ("write_blue", pal.write_blue),
+            ("press_violet", pal.press_violet),
+        ] {
+            let fill = Color32::from_rgb(
+                (bg.r() as f32 * 0.30 + sr * 0.70).round().clamp(0.0, 255.0) as u8,
+                (bg.g() as f32 * 0.30 + sg * 0.70).round().clamp(0.0, 255.0) as u8,
+                (bg.b() as f32 * 0.30 + sb * 0.70).round().clamp(0.0, 255.0) as u8,
+            );
+            let cr = contrast(dis_fg, fill);
+            assert!(
+                cr >= 4.5,
+                "{:?} devre dışı {} düğme kontrastı WCAG AA altında: {:.2}",
+                mode,
+                bname,
+                cr
+            );
+        }
+    }
+}
+
+#[test]
+fn test_v191_audit_url_traversal_junctions_install_queue_escape_and_previews() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Updater URL path-traversal & encoded-escape rejection
+    for bad_url in [
+        "https://github.com/mertdmrc8/../attacker/AnvilForge/releases/tag/v9.0.0",
+        "https://github.com/mertdmrc8/AnvilForge/../../attacker/evil.exe",
+        "https://github.com/mertdmrc8/%2e%2e/attacker/AnvilForge/releases",
+        "https://github.com/mertdmrc8/%2E%2E/attacker/evil.exe",
+        "https://github.com/mertdmrc8/AnvilForge/%2f..%2fattacker",
+        "https://github.com/mertdmrc8/AnvilForge/%5c..%5cattacker",
+        r"https://github.com/mertdmrc8\..\attacker\evil.exe",
+        "https://github.com/mertdmrc8/./AnvilForge/releases/tag/v1.0.0",
+    ] {
+        assert!(
+            validate_release_page_url(bad_url).is_err(),
+            "Path-traversal release URL reddedilmeli: {}",
+            bad_url
+        );
+        assert!(
+            validate_installer_download_url(bad_url).is_err(),
+            "Path-traversal download URL reddedilmeli: {}",
+            bad_url
+        );
+    }
+
+    // 2. Windows NTFS directory junction isolation in profile export & pinned folder scan
+    #[cfg(windows)]
+    {
+        let secret_dir = tmp.path().join("outside_secret");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::write(secret_dir.join("secret.json"), r#"{"secret":"do_not_export"}"#).unwrap();
+        std::fs::write(secret_dir.join("gizli.xlsx"), b"secret-xlsx").unwrap();
+
+        let local_root = tmp.path().join("junc_local");
+        let forge_dir = local_root.join("AnvilForge");
+        std::fs::create_dir_all(&forge_dir).unwrap();
+        std::fs::write(forge_dir.join("settings.json"), r#"{"theme":"Dark"}"#).unwrap();
+
+        let junction_in_profile = forge_dir.join("linked_secret");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_in_profile.to_string_lossy(),
+                &secret_dir.to_string_lossy(),
+            ])
+            .status()
+            .expect("mklink /J çalıştırılabilmeli");
+        assert!(status.success(), "NTFS kavşağı oluşturulamadı");
+
+        let zip_out = tmp.path().join("junction_guard.anvilprofile.zip");
+        let roots = ProfileRoots::new(local_root.clone(), None);
+        let rep = export_profile_zip_from(&zip_out, &roots).unwrap();
+        assert_eq!(
+            rep.files_count, 1,
+            "Profil dışa aktarma NTFS kavşağı içindeki dosyaları ASLA almamalı!"
+        );
+        let zf = std::fs::File::open(&zip_out).unwrap();
+        let mut archive = zip::ZipArchive::new(zf).unwrap();
+        for i in 0..archive.len() {
+            let name = archive.by_index(i).unwrap().name().to_string();
+            assert!(
+                !name.contains("secret.json"),
+                "NTFS kavşağı dışındaki gizli dosya arşive sızdı: {}",
+                name
+            );
+        }
+
+        // Pinned folder scanner must also skip NTFS junctions
+        let ws_root = tmp.path().join("junc_ws");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::write(ws_root.join("normal.xlsx"), b"ok").unwrap();
+        let ws_junc = ws_root.join("linked_outside");
+        let st2 = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &ws_junc.to_string_lossy(),
+                &secret_dir.to_string_lossy(),
+            ])
+            .status()
+            .expect("mklink /J çalıştırılabilmeli");
+        assert!(st2.success());
+        let scanned = scan_supported_files_in_folder(&ws_root, MAX_PINNED_FOLDER_SCAN_FILES);
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].file_name, "normal.xlsx");
+    }
+
+    // 3. Duplicate install re-queueing guard (single & batch)
+    let ctx = egui::Context::default();
+    let mut app = AnvilForgeApp::new(&ctx);
+    if let Some(e) = app.app_entry_mut(AppId::AnvilGrid) {
+        e.busy_status = Some("İndiriliyor %50...".to_string());
+    }
+    assert!(app.is_target_install_busy(UpdateTarget::App(AppId::AnvilGrid)));
+    assert!(!app.is_target_install_busy(UpdateTarget::App(AppId::AnvilWrite)));
+
+    app.start_install_or_update(&ctx, UpdateTarget::App(AppId::AnvilGrid));
+    assert!(
+        app.update_queue.is_empty(),
+        "Zaten kurulumda olan uygulama kuyruğa ikinci kez eklenmemeli!"
+    );
+    app.start_install_or_update(&ctx, UpdateTarget::App(AppId::AnvilWrite));
+    assert_eq!(
+        app.update_queue.len(),
+        1,
+        "Farklı bir uygulama sıraya alınabilmeli!"
+    );
+    app.update_queue.clear();
+    if let Some(e) = app.app_entry_mut(AppId::AnvilGrid) {
+        e.busy_status = None;
+    }
+
+    app.batch_update.start([UpdateTarget::App(AppId::AnvilPress)]);
+    assert!(app.is_target_install_busy(UpdateTarget::App(AppId::AnvilPress)));
+    app.start_install_or_update(&ctx, UpdateTarget::App(AppId::AnvilPress));
+    assert!(app.update_queue.is_empty());
+    app.batch_update.clear();
+
+    // 4. Escape key on Settings/Apps ignores hidden preview drawer & cancels confirm_uninstall + banner
+    let sample_txt = tmp.path().join("ornek.txt");
+    std::fs::write(&sample_txt, "Merhaba Anvil").unwrap();
+    app.select_file_for_preview(sample_txt.clone());
+    app.active_workspace_folder = None;
+    app.active_tab = NavTab::Apps;
+    app.confirm_uninstall = Some(AppId::AnvilGrid);
+    app.status_banner = Some(("Test bildirimi".to_string(), false));
+
+    run_frame(
+        &mut app,
+        &ctx,
+        Vec2::new(1024.0, 700.0),
+        vec![Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert_eq!(
+        app.confirm_uninstall, None,
+        "Esc kaldırma onayını iptal etmeli!"
+    );
+    assert!(
+        app.preview_drawer_open,
+        "Apps sekmesindeyken görünmeyen önizleme çekmecesi Esc ile yutulmamalı!"
+    );
+
+    run_frame(
+        &mut app,
+        &ctx,
+        Vec2::new(1024.0, 700.0),
+        vec![Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(
+        app.status_banner.is_none(),
+        "İkinci Esc görünmeyen çekmece yerine status_banner'ı kapatmalı!"
+    );
+    assert!(app.preview_drawer_open);
+
+    // Narrow workspace view with 0 matching files still displays open inline preview card
+    let empty_ws = tmp.path().join("bos_ws");
+    std::fs::create_dir_all(&empty_ws).unwrap();
+    app.open_workspace_folder(empty_ws);
+    app.workspace_search = "eslesmeyen_sorgu".to_string();
+    run_frame(&mut app, &ctx, Vec2::new(820.0, 540.0), vec![]);
+    assert!(
+        app.last_preview_drawer_rect.is_some(),
+        "Dar çalışma alanı görünümünde sonuç 0 olsa bile açık önizleme kartı görünür kalmalı!"
+    );
+    app.active_workspace_folder = None;
+    app.clear_file_preview();
+
+    // 5. Preview fixes: RTF {\pict}/{\info}/{\object}, leading blank lines, UTF-16LE/BE BOM
+    let rtf_with_pict = r"{\rtf1\ansi{\info{\title GizliUstVeri}}{\pict\pngblip 89504e470d0a1a0a0000000d49484452}{\object\objemb deadbeef}Gerçek Belge Metni\par İkinci Satır}";
+    let stripped_rtf = strip_basic_rtf(rtf_with_pict);
+    assert!(stripped_rtf.contains("Gerçek Belge Metni"));
+    assert!(stripped_rtf.contains("İkinci Satır"));
+    assert!(!stripped_rtf.contains("89504e47"));
+    assert!(!stripped_rtf.contains("GizliUstVeri"));
+    assert!(!stripped_rtf.contains("deadbeef"));
+
+    let blank_lead_txt = tmp.path().join("bosluklu.txt");
+    std::fs::write(
+        &blank_lead_txt,
+        "\n\n\n\n\n\n\n\n\n\nİlk gerçek satır\nİkinci gerçek satır\n",
+    )
+    .unwrap();
+    let prev_blank = inspect_file_preview(&blank_lead_txt);
+    assert_eq!(
+        prev_blank.excerpt_lines.first().map(String::as_str),
+        Some("İlk gerçek satır"),
+        "Başta 10 boş satır olsa bile gerçek içerik gösterilmeli!"
+    );
+
+    let utf16le_txt = tmp.path().join("turkce_utf16le.txt");
+    let mut le_bytes = vec![0xFFu8, 0xFEu8];
+    for u in "İstanbul Şğüöçİı\r\nİkinci Satır".encode_utf16() {
+        le_bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(&utf16le_txt, &le_bytes).unwrap();
+    let prev_le = inspect_file_preview(&utf16le_txt);
+    assert_eq!(
+        prev_le.excerpt_lines.first().map(String::as_str),
+        Some("İstanbul Şğüöçİı")
+    );
+
+    let utf16be_txt = tmp.path().join("turkce_utf16be.txt");
+    let mut be_bytes = vec![0xFEu8, 0xFFu8];
+    for u in "AnvilForge UTF-16BE Önizleme".encode_utf16() {
+        be_bytes.extend_from_slice(&u.to_be_bytes());
+    }
+    std::fs::write(&utf16be_txt, &be_bytes).unwrap();
+    let prev_be = inspect_file_preview(&utf16be_txt);
+    assert_eq!(
+        prev_be.excerpt_lines.first().map(String::as_str),
+        Some("AnvilForge UTF-16BE Önizleme")
+    );
+
+    // 6. Bridge timestamp microsecond/nanosecond scaling & recent directory size_bytes == None
+    assert_eq!(
+        format_bridge_timestamp("1766565000000000"),
+        "24.12.2025 08:30:00"
+    );
+    assert_eq!(
+        format_bridge_timestamp("1766565000000000000"),
+        "24.12.2025 08:30:00"
+    );
+
+    let fake_dir_as_recent = tmp.path().join("klasor.xlsx");
+    std::fs::create_dir_all(&fake_dir_as_recent).unwrap();
+    let grid_recent = tmp.path().join("dir_recent.json");
+    let write_settings = tmp.path().join("empty_write.json");
+    std::fs::write(
+        &grid_recent,
+        serde_json::to_string(&vec![&fake_dir_as_recent]).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&write_settings, "{}").unwrap();
+    let recs =
+        collect_recent_files_from_sources(&grid_recent, &write_settings, &ForgeSettings::default());
+    assert_eq!(recs.len(), 1);
+    assert!(!recs[0].exists);
+    assert_eq!(recs[0].size_bytes, None);
+}
+
+#[test]
+fn test_v1100_all_five_features_project_pack_release_notes_backups_drop_pill_and_recents() {
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.0");
+
+    let forbidden = [
+        "anvil office suite",
+        "ms word",
+        "ms excel",
+        "ms office",
+        "tugbay",
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+
+    // ---------------------------------------------------------------------
+    // 1. Çalışma Alanı "Yeni Proje Paketi" Başlatıcı
+    // ---------------------------------------------------------------------
+    for bad_name in [
+        "",
+        "   ",
+        ".",
+        "..",
+        "a/../b",
+        r"foo\bar",
+        "foo/bar",
+        "CON",
+        "NUL.txt",
+        "COM1",
+        "trailing.",
+        "trailing. ",
+        "bad<name>",
+        "bad:name",
+        "bad|name",
+        "bad?name",
+        "bad*name",
+        &"Ş".repeat(81),
+    ] {
+        assert!(
+            validate_project_pack_name(bad_name).is_err(),
+            "Geçersiz proje adı reddedilmeli: {:?}",
+            bad_name
+        );
+    }
+    assert_eq!(
+        validate_project_pack_name("  2026_İstanbul_Şube  ").unwrap(),
+        "2026_İstanbul_Şube"
+    );
+
+    let ws_root = tmp.path().join("Calisma_Alani");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    let pack = create_project_pack(&ws_root, "2026_İstanbul_Şube", false).unwrap();
+    assert!(pack.pack_dir.is_dir());
+    assert!(pack.xlsx_path.is_file());
+    assert!(pack.docx_path.is_file());
+    assert!(pack.pdf_archive_dir.is_dir());
+    assert_eq!(
+        pack.xlsx_path.file_name().and_then(|s| s.to_str()),
+        Some(PACK_XLSX_NAME)
+    );
+    assert_eq!(
+        pack.docx_path.file_name().and_then(|s| s.to_str()),
+        Some(PACK_DOCX_NAME)
+    );
+    assert_eq!(
+        pack.pdf_archive_dir.file_name().and_then(|s| s.to_str()),
+        Some(PACK_PDF_SUBDIR)
+    );
+
+    // Oluşturulan OOXML dosyaları preview inceleyicisinden tam geçerli geçmeli
+    let xlsx_prev = inspect_file_preview(&pack.xlsx_path);
+    assert!(xlsx_prev.summary_badges.iter().any(|b| b == "2 Sayfa"));
+    assert!(xlsx_prev.excerpt_lines.iter().any(|l| l.contains("Bütçe Özeti")));
+    assert!(xlsx_prev.excerpt_lines.iter().any(|l| l.contains("Gelir-Gider")));
+
+    let docx_prev = inspect_file_preview(&pack.docx_path);
+    assert!(docx_prev
+        .excerpt_lines
+        .iter()
+        .any(|l| l.contains("2026_İstanbul_Şube — Proje Raporu")));
+
+    // overwrite=false iken mevcut dosyalar korunmalı ve hata dönmeli
+    assert!(create_project_pack(&ws_root, "2026_İstanbul_Şube", false).is_err());
+    // overwrite=true iken başarıyla yeniden üretilmeli
+    assert!(create_project_pack(&ws_root, "2026_İstanbul_Şube", true).is_ok());
+
+    // ---------------------------------------------------------------------
+    // 2. Uygulama İçi Sürüm Notları Çekmecesi (API allowlist, Markdown, Offline)
+    // ---------------------------------------------------------------------
+    assert!(
+        validate_github_api_release_url(
+            "https://api.github.com/repos/mertdmrc8/AnvilGrid/releases/latest"
+        )
+        .is_ok()
+    );
+    for bad_api in [
+        "http://api.github.com/repos/mertdmrc8/AnvilGrid/releases/latest",
+        "https://evil.example.com/repos/mertdmrc8/AnvilGrid/releases/latest",
+        "https://api.github.com/repos/attacker/AnvilGrid/releases/latest",
+        "https://api.github.com/repos/mertdmrc8/../attacker/releases/latest",
+        "https://api.github.com/repos/mertdmrc8/%2e%2e/attacker/releases/latest",
+    ] {
+        assert!(
+            validate_github_api_release_url(bad_api).is_err(),
+            "Güvensiz GitHub API URL reddedilmeli: {}",
+            bad_api
+        );
+    }
+
+    let md_blocks = parse_release_notes_markdown(
+        "# AnvilGrid v9.5.0\n## Yenilikler\n- **KDV Hesaplayıcı** eklendi (`%20`)\n* Türkçe karakterler: ĞğİıŞş\n---\nAçıklama satırı.",
+    );
+    assert!(md_blocks.contains(&ReleaseNoteBlock::Heading {
+        level: 1,
+        text: "AnvilGrid v9.5.0".to_string()
+    }));
+    assert!(md_blocks.contains(&ReleaseNoteBlock::Heading {
+        level: 2,
+        text: "Yenilikler".to_string()
+    }));
+    assert!(md_blocks.contains(&ReleaseNoteBlock::Bullet(
+        "KDV Hesaplayıcı eklendi (%20)".to_string()
+    )));
+    assert!(md_blocks.contains(&ReleaseNoteBlock::Bullet(
+        "Türkçe karakterler: ĞğİıŞş".to_string()
+    )));
+    assert!(md_blocks.contains(&ReleaseNoteBlock::Divider));
+    assert!(md_blocks.contains(&ReleaseNoteBlock::Paragraph("Açıklama satırı.".to_string())));
+
+    let offline = build_offline_release_notes(
+        UpdateTarget::App(AppId::AnvilWrite),
+        Some("3.12.0"),
+        Some("https://evil.com/phish"),
+        "ağ yok",
+    );
+    assert!(offline.is_offline_fallback);
+    assert_eq!(offline.tag_name, "v3.12.0");
+    assert!(
+        offline
+            .html_url
+            .starts_with("https://github.com/mertdmrc8/AnvilWrite/"),
+        "Geçersiz yedek URL güvenli GitHub adresine düşmeli: {}",
+        offline.html_url
+    );
+    let offline_low = offline.body_markdown.to_lowercase();
+    for f in forbidden {
+        assert!(!offline_low.contains(f));
+    }
+
+    // ---------------------------------------------------------------------
+    // 3. Otomatik Profil Geri Dönüş Noktaları (Son 3 Budama + İşlemsel Geri Yükleme)
+    // ---------------------------------------------------------------------
+    let prof_local = tmp.path().join("auto_bk_local");
+    std::fs::create_dir_all(prof_local.join("AnvilForge")).unwrap();
+    std::fs::create_dir_all(prof_local.join("AnvilGrid")).unwrap();
+    std::fs::write(
+        prof_local.join("AnvilForge").join("settings.json"),
+        r#"{"theme":"Midnight","default_font":"Georgia"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        prof_local.join("AnvilGrid").join("settings.json"),
+        r#"{"theme":"Midnight","turkish_formulas":true}"#,
+    )
+    .unwrap();
+
+    let bk_roots = ProfileRoots::new(prof_local.clone(), None);
+    let mut created_rps = Vec::new();
+    for reason in ["manual", "preupdate", "scheduled", "manual", "preupdate"] {
+        created_rps.push(create_auto_restore_point_in(&bk_roots, reason).unwrap());
+    }
+    let listed = list_restore_points_in(&bk_roots);
+    assert_eq!(
+        listed.len(),
+        MAX_AUTO_RESTORE_POINTS,
+        "Yalnızca en yeni 3 geri dönüş noktası saklanmalı!"
+    );
+    assert_eq!(listed[0].reason_slug, "preupdate");
+    assert_eq!(listed[0].reason_label_tr, "Güncelleme Öncesi");
+
+    // Yedek arşivi `backups/` klasörünü kendi içine özyinelemeli eklememeli!
+    {
+        let f = std::fs::File::open(&listed[0].path).unwrap();
+        let mut archive = zip::ZipArchive::new(f).unwrap();
+        for i in 0..archive.len() {
+            let name = archive.by_index(i).unwrap().name().to_string();
+            assert!(
+                !name.to_ascii_lowercase().contains("backups/"),
+                "Geri dönüş noktası backups/ klasörünü içermemeli: {}",
+                name
+            );
+        }
+    }
+
+    // Zamanlanmış yedekleme aralığı kontrolü
+    assert!(maybe_create_scheduled_restore_point(
+        &bk_roots,
+        1_700_000_000,
+        1_700_000_000 + 3600,
+        WEEKLY_BACKUP_INTERVAL_SECS,
+    )
+    .is_none());
+    let due = maybe_create_scheduled_restore_point(
+        &bk_roots,
+        1_700_000_000,
+        1_700_000_000 + WEEKLY_BACKUP_INTERVAL_SECS,
+        WEEKLY_BACKUP_INTERVAL_SECS,
+    );
+    assert!(due.is_some());
+    assert!(due.unwrap().is_ok());
+    assert_eq!(list_restore_points_in(&bk_roots).len(), 3);
+
+    // Geri yükleme yerel custom_app_paths'i korurken ayarları geri getirmeli
+    std::fs::write(
+        prof_local.join("AnvilForge").join("settings.json"),
+        r#"{"theme":"Light","default_font":"Arial"}"#,
+    )
+    .unwrap();
+    let mut kept_paths = std::collections::HashMap::new();
+    kept_paths.insert(AppId::AnvilGrid, PathBuf::from(r"C:\Local\AnvilGrid.exe"));
+    let preserved = PreservedForgeLocalSettings {
+        custom_app_paths: kept_paths.clone(),
+        start_with_windows: false,
+    };
+    let latest_rp = list_restore_points_in(&bk_roots).into_iter().next().unwrap();
+    import_profile_zip_into_with_preserved(&latest_rp.path, &bk_roots, Some(&preserved)).unwrap();
+    let restored_cfg =
+        ForgeSettings::load_from_path(&prof_local.join("AnvilForge").join("settings.json"));
+    assert_eq!(restored_cfg.theme, ThemeMode::Midnight);
+    assert_eq!(restored_cfg.custom_app_paths, kept_paths);
+
+    // ---------------------------------------------------------------------
+    // 4. Tepsi Menüsü İlk 3 Sabitlenen Dosya & Ctrl+K Son 5 Eylem
+    // ---------------------------------------------------------------------
+    let pinned_input = vec![
+        (
+            PathBuf::from(r"C:\Belgeler\İstanbul_Çok_Uzun_Bütçe_Raporu_2026_Final&Onay.xlsx"),
+            AppId::AnvilGrid,
+        ),
+        (PathBuf::from(r"C:\Belgeler\Makale.docx"), AppId::AnvilWrite),
+        (PathBuf::from(r"C:\Belgeler\Katalog.pdf"), AppId::AnvilPress),
+        (PathBuf::from(r"C:\Belgeler\Dorduncu.csv"), AppId::AnvilGrid),
+    ];
+    let tray_items = build_tray_pinned_menu_items(&pinned_input);
+    assert_eq!(tray_items.len(), MAX_TRAY_PINNED_FILES);
+    assert_eq!(tray_items[0].0, CMD_PINNED_BASE);
+    assert_eq!(tray_items[2].0, CMD_PINNED_BASE + 2);
+    assert!(tray_items[0].1.contains("…"));
+    assert!(tray_items[0].1.ends_with("(AnvilGrid)"));
+    assert!(tray_items[1].1.contains("Makale.docx (AnvilWrite)"));
+    assert!(tray_items[2].1.contains("Katalog.pdf (AnvilPress)"));
+
+    // & kaçışı doğrulaması (Win32 menü kısayol çakışması olmamalı)
+    let amp_items = build_tray_pinned_menu_items(&[(
+        PathBuf::from(r"C:\Docs\Gelir&Gider.xlsx"),
+        AppId::AnvilGrid,
+    )]);
+    assert!(amp_items[0].1.contains("Gelir&&Gider.xlsx"));
+
+    let ctx = egui::Context::default();
+    let mut app = AnvilForgeApp::new(&ctx);
+    app.restore_points = list_restore_points_in(&bk_roots);
+
+    // Ctrl+K son 5 eylem kaydı, tekilleştirme ve üste taşıma
+    app.execute_palette_action(&ctx, PaletteAction::Theme(ThemeMode::Dark));
+    app.execute_palette_action(&ctx, PaletteAction::Theme(ThemeMode::Light));
+    app.execute_palette_action(&ctx, PaletteAction::Theme(ThemeMode::Midnight));
+    app.execute_palette_action(&ctx, PaletteAction::Nav(NavTab::Apps));
+    app.execute_palette_action(&ctx, PaletteAction::Nav(NavTab::Recent));
+    app.execute_palette_action(&ctx, PaletteAction::Nav(NavTab::Settings));
+    assert_eq!(
+        app.settings.recent_palette_commands.len(),
+        crate::settings::MAX_RECENT_PALETTE_COMMANDS
+    );
+    // Tekrar çalıştırılan eski eylem en üste taşınmalı
+    app.execute_palette_action(&ctx, PaletteAction::Theme(ThemeMode::Light));
+    assert_eq!(
+        app.settings.recent_palette_commands.first().map(String::as_str),
+        Some("theme:Light")
+    );
+    let empty_q_entries = app.collect_palette_entries("");
+    assert!(empty_q_entries.len() >= 5);
+    assert!(empty_q_entries[0].is_recent_command);
+    assert_eq!(empty_q_entries[0].action, PaletteAction::Theme(ThemeMode::Light));
+    assert_eq!(empty_q_entries[1].action, PaletteAction::Nav(NavTab::Settings));
+
+    // ---------------------------------------------------------------------
+    // 5. Sürükle-Bırak Akıllı Eylem Kapsülü + Tüm Yeni UI Öğeleri Headless Doğrulaması
+    // ---------------------------------------------------------------------
+    // Tek klasör bırakma -> Folder eylem kapsülü
+    app.handle_dropped_paths(&ctx, vec![ws_root.clone()]);
+    assert_eq!(
+        app.drop_action_pill,
+        Some(DroppedItemKind::Folder(ws_root.clone()))
+    );
+
+    for &mode in &[ThemeMode::Dark, ThemeMode::Light] {
+        app.settings.theme = mode;
+        for vp in [
+            Vec2::new(640.0, 500.0),
+            Vec2::new(820.0, 540.0),
+            Vec2::new(1280.0, 800.0),
+        ] {
+            // A) Sürükle-Bırak Kapsülü (Klasör & Dosya)
+            app.drop_action_pill = Some(DroppedItemKind::Folder(ws_root.clone()));
+            run_frame(&mut app, &ctx, vp, vec![]);
+            let dp = app
+                .last_drop_pill_rect
+                .expect("Klasör bırakma eylem kapsülü çizilmeli!");
+            assert!(dp.min.x >= 0.0 && dp.max.x <= vp.x + 2.0);
+            assert!(dp.min.y >= 0.0 && dp.max.y <= vp.y + 2.0);
+
+            app.handle_dropped_paths(&ctx, vec![pack.xlsx_path.clone()]);
+            assert_eq!(
+                app.drop_action_pill,
+                Some(DroppedItemKind::SupportedFile {
+                    path: pack.xlsx_path.clone(),
+                    app: AppId::AnvilGrid,
+                })
+            );
+            run_frame(&mut app, &ctx, vp, vec![]);
+            let dp2 = app
+                .last_drop_pill_rect
+                .expect("Dosya bırakma eylem kapsülü çizilmeli!");
+            assert!(dp2.min.x >= 0.0 && dp2.max.x <= vp.x + 2.0);
+
+            // Esc kapsülü kapatmalı
+            run_frame(
+                &mut app,
+                &ctx,
+                vp,
+                vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            assert!(app.drop_action_pill.is_none());
+
+            // B) Uygulama İçi Sürüm Notları Çekmecesi (Apps sekmesinde sağ/satır-içi)
+            app.active_workspace_folder = None;
+            app.active_tab = NavTab::Apps;
+            app.open_release_notes_drawer(&ctx, UpdateTarget::App(AppId::AnvilGrid));
+            app.release_notes_data = Some(ReleaseNotesData {
+                target: UpdateTarget::App(AppId::AnvilGrid),
+                tag_name: "v9.5.0".to_string(),
+                latest_version: "9.5.0".to_string(),
+                published_at: Some("25.12.2026 12:00:00".to_string()),
+                body_markdown: "## Yenilikler\n- KDV ve Tevkifat aracı\n- Yan yana sayfa görünümü"
+                    .to_string(),
+                html_url: "https://github.com/mertdmrc8/AnvilGrid/releases/tag/v9.5.0".to_string(),
+                is_offline_fallback: false,
+            });
+            run_frame(&mut app, &ctx, vp, vec![]);
+            let rn = app
+                .last_release_notes_drawer_rect
+                .expect("Sürüm notları çekmecesi çizilmeli!");
+            assert!(rn.min.x >= 0.0 && rn.max.x <= vp.x + 2.0);
+            if vp.x >= 980.0 {
+                for card_r in &app.last_card_rects {
+                    assert!(
+                        !card_r.shrink(1.0).intersects(rn.shrink(1.0)),
+                        "Sürüm notları çekmecesi uygulama kartıyla çakıştı!"
+                    );
+                }
+            }
+            app.release_notes_open = false;
+
+            // C) Ayarlar sekmesi: Otomatik geri dönüş noktaları görünümü
+            app.active_tab = NavTab::Settings;
+            run_frame(&mut app, &ctx, vp, vec![]);
+            assert_eq!(app.last_restore_points_count, 3);
+            let prof_r = app.last_profile_card_rect.expect("Profil kartı çizilmeli!");
+            assert!(prof_r.max.x <= vp.x + 2.0);
+
+            // D) Çalışma Alanı + Yeni Proje Paketi Modalı
+            app.open_workspace_folder(ws_root.clone());
+            app.project_pack_open = true;
+            run_frame(&mut app, &ctx, vp, vec![]);
+            let pm = app
+                .last_project_pack_modal_rect
+                .expect("Proje paketi modalı çizilmeli!");
+            assert!(pm.min.x >= 0.0 && pm.max.x <= vp.x + 2.0);
+            assert!(pm.min.y >= 0.0 && pm.max.y <= vp.y + 2.0);
+            app.project_pack_open = false;
+            app.active_workspace_folder = None;
         }
     }
 }

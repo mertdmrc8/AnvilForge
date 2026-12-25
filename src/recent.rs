@@ -129,7 +129,7 @@ pub fn collect_recent_files_from_all(
             .unwrap_or_default();
         let meta = fs::metadata(&path).ok();
         let exists = meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
-        let size_bytes = meta.as_ref().map(|m| m.len());
+        let size_bytes = meta.as_ref().filter(|m| m.is_file()).map(|m| m.len());
         let modified_secs = meta
             .as_ref()
             .and_then(|m| m.modified().ok())
@@ -322,6 +322,21 @@ fn should_skip_subdir(name: &str) -> bool {
     )
 }
 
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Sabitlenen bir klasördeki desteklenen belgeleri/tabloları/PDF'leri sığ BFS (derinlik <= 2) ile tarar.
 /// Maksimum `max_files`, `MAX_VISITED_ENTRIES` ve `MAX_SUBDIRS` sınırlarına ulaşınca durarak anlık yanıt
 /// ve düşük RAM garanti eder.
@@ -359,13 +374,13 @@ pub(crate) fn scan_supported_files_in_folder_with_caps(
             }
             visited_entries += 1;
             let path = entry.path();
-            let Ok(ft) = entry.file_type() else {
+            let Ok(sym_meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if ft.is_symlink() {
+            if is_symlink_or_reparse_point(&sym_meta) {
                 continue;
             }
-            if ft.is_dir() {
+            if sym_meta.is_dir() {
                 if depth < 2 && queued_subdirs < max_subdirs {
                     let dname = entry.file_name();
                     let dname_str = dname.to_string_lossy();
@@ -376,7 +391,7 @@ pub(crate) fn scan_supported_files_in_folder_with_caps(
                 }
                 continue;
             }
-            if !ft.is_file() {
+            if !sym_meta.is_file() {
                 continue;
             }
             let Some(app) = route_file_to_app(&path) else {
@@ -392,11 +407,10 @@ pub(crate) fn scan_supported_files_in_folder_with_caps(
                 .and_then(|p| p.strip_prefix(folder).ok())
                 .map(|rel| rel.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let meta = entry.metadata().ok();
-            let size_bytes = meta.as_ref().map(|m| m.len());
-            let modified_secs = meta
-                .as_ref()
-                .and_then(|m| m.modified().ok())
+            let size_bytes = Some(sym_meta.len());
+            let modified_secs = sym_meta
+                .modified()
+                .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs());
 

@@ -370,7 +370,25 @@ fn inspect_text_like(
         return;
     }
     let truncated = size_bytes > MAX_TEXT_READ_BYTES;
-    let raw_text = String::from_utf8_lossy(&buf);
+    let decoded_owned: String;
+    let raw_text: &str = if buf.len() >= 2 && buf[0] == 0xFF && buf[1] == 0xFE {
+        let u16s: Vec<u16> = buf[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        decoded_owned = String::from_utf16_lossy(&u16s);
+        &decoded_owned
+    } else if buf.len() >= 2 && buf[0] == 0xFE && buf[1] == 0xFF {
+        let u16s: Vec<u16> = buf[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        decoded_owned = String::from_utf16_lossy(&u16s);
+        &decoded_owned
+    } else {
+        decoded_owned = String::from_utf8_lossy(&buf).into_owned();
+        &decoded_owned
+    };
     let cleaned = raw_text.trim_start_matches('\u{FEFF}');
 
     if ext == "rtf" {
@@ -421,11 +439,13 @@ fn inspect_text_like(
     }
     badges.push(format_bytes_tr(size_bytes));
 
-    for l in cleaned.lines().take(MAX_EXCERPT_LINES) {
+    for l in cleaned
+        .lines()
+        .skip_while(|l| l.trim().is_empty())
+        .take(MAX_EXCERPT_LINES)
+    {
         let t = l.trim_end();
-        if !t.is_empty() || !lines.is_empty() {
-            lines.push(clip_line(t, MAX_EXCERPT_LINE_CHARS));
-        }
+        lines.push(clip_line(t, MAX_EXCERPT_LINE_CHARS));
     }
     if lines.is_empty() {
         lines.push("(Boş metin dosyası)".to_string());
@@ -1196,12 +1216,17 @@ pub(crate) fn strip_basic_rtf(input: &str) -> String {
             b'{' => {
                 depth += 1;
                 uc_stack.push(uc_skip);
-                // Üst veri gruplarını (fonttbl, colortbl, stylesheet, info) atla
+                // Üst veri ve gömülü ikili gruplarını (fonttbl, colortbl, stylesheet, pict, object, info, listtable) atla
                 if skip_group_depth.is_none() {
                     let peek = &bytes[i + 1..bytes.len().min(i + 24)];
                     if peek.starts_with(b"\\fonttbl")
                         || peek.starts_with(b"\\colortbl")
                         || peek.starts_with(b"\\stylesheet")
+                        || peek.starts_with(b"\\pict")
+                        || peek.starts_with(b"\\object")
+                        || peek.starts_with(b"\\info")
+                        || peek.starts_with(b"\\listtable")
+                        || peek.starts_with(b"\\listoverridetable")
                         || peek.starts_with(b"\\*\\")
                     {
                         skip_group_depth = Some(depth);

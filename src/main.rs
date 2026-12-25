@@ -12,6 +12,7 @@ mod fonts;
 mod icons;
 mod preview;
 mod profile_sync;
+mod project_pack;
 mod recent;
 mod settings;
 mod theme;

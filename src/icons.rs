@@ -29,6 +29,8 @@ pub enum Icon {
     Preview,
     Storage,
     Trash,
+    Package,
+    ReleaseNotes,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -291,6 +293,33 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             ));
             painter.line_segment([p(-1.4, -0.8), p(-1.2, 3.2)], st);
             painter.line_segment([p(1.4, -0.8), p(1.2, 3.2)], st);
+        }
+        Icon::Package => {
+            // 3B izometrik paket kutusu (Yeni Proje Paketi)
+            painter.add(Shape::closed_line(
+                vec![
+                    p(0.0, -5.8),
+                    p(5.4, -2.8),
+                    p(5.4, 2.8),
+                    p(0.0, 5.8),
+                    p(-5.4, 2.8),
+                    p(-5.4, -2.8),
+                ],
+                st,
+            ));
+            painter.add(Shape::line(
+                vec![p(-5.4, -2.8), p(0.0, 0.2), p(5.4, -2.8)],
+                st,
+            ));
+            painter.line_segment([p(0.0, 0.2), p(0.0, 5.8)], st);
+        }
+        Icon::ReleaseNotes => {
+            // Sürüm Notları belgesi (satırlar + sağ üst yıldız/nokta)
+            let box_r = Rect::from_min_max(p(-5.0, -5.6), p(5.0, 5.6));
+            painter.rect_stroke(box_r, CornerRadius::same(2), st, egui::StrokeKind::Middle);
+            painter.line_segment([p(-2.8, -2.4), p(2.8, -2.4)], st);
+            painter.line_segment([p(-2.8, 0.2), p(2.8, 0.2)], st);
+            painter.line_segment([p(-2.8, 2.8), p(1.0, 2.8)], st);
         }
     }
 }

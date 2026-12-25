@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -29,8 +30,14 @@ pub const MAX_PROFILE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_PROFILE_TOTAL_BYTES: u64 = 48 * 1024 * 1024;
 /// Arşiv başına izin verilen maksimum dosya sayısı.
 pub const MAX_PROFILE_FILES: usize = 400;
+/// Otomatik profil geri dönüş noktası üst sınırı (en yeni 3 yedek tutulur).
+pub const MAX_AUTO_RESTORE_POINTS: usize = 3;
+/// Haftalık otomatik profil yedeği aralığı (7 gün).
+pub const WEEKLY_BACKUP_INTERVAL_SECS: u64 = 7 * 86_400;
 /// Alt klasör tarama derinlik üst sınırı.
 const MAX_SCAN_DEPTH: usize = 4;
+
+static BACKUP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileRoots {
@@ -112,7 +119,8 @@ fn should_skip_dir_name(name: &str) -> bool {
     }
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "cache"
+        "backups"
+            | "cache"
             | "caches"
             | "temp"
             | "tmp"
@@ -204,6 +212,11 @@ fn collect_dir_files(
     if depth > MAX_SCAN_DEPTH || out.len() >= MAX_PROFILE_FILES {
         return;
     }
+    if let Ok(dir_meta) = fs::symlink_metadata(dir) {
+        if is_symlink_or_reparse_point(&dir_meta) {
+            return;
+        }
+    }
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
@@ -215,13 +228,13 @@ fn collect_dir_files(
             break;
         }
         let path = entry.path();
-        let Ok(ft) = entry.file_type() else {
+        let Ok(sym_meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if ft.is_symlink() {
+        if is_symlink_or_reparse_point(&sym_meta) {
             continue;
         }
-        if ft.is_dir() {
+        if sym_meta.is_dir() {
             let dname = entry.file_name();
             let dstr = dname.to_string_lossy();
             if !should_skip_dir_name(&dstr) {
@@ -238,13 +251,10 @@ fn collect_dir_files(
             }
             continue;
         }
-        if !ft.is_file() {
+        if !sym_meta.is_file() {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let sz = meta.len();
+        let sz = sym_meta.len();
         if !should_include_profile_file(&path, sz) {
             continue;
         }
@@ -1175,4 +1185,192 @@ pub fn import_profile_zip_into_with_preserved(
         total_bytes: actual_total_bytes,
         archive_path: zip_path.to_path_buf(),
     })
+}
+
+/// `%LOCALAPPDATA%\AnvilForge\backups\` altındaki otomatik geri dönüş noktası girdisi.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestorePointEntry {
+    pub path: PathBuf,
+    pub file_name: String,
+    pub reason_slug: String,
+    pub reason_label_tr: String,
+    pub created_unix: u64,
+    pub size_bytes: u64,
+}
+
+impl RestorePointEntry {
+    pub fn formatted_time_tr(&self) -> String {
+        if self.created_unix > 0 {
+            crate::bridge::format_bridge_timestamp(&self.created_unix.to_string())
+        } else {
+            "Bilinmiyor".to_string()
+        }
+    }
+}
+
+pub fn auto_backups_dir(roots: &ProfileRoots) -> PathBuf {
+    roots.local_app_data.join("AnvilForge").join("backups")
+}
+
+fn reason_label_for_slug(slug: &str) -> &'static str {
+    match slug {
+        "preupdate" => "Güncelleme Öncesi",
+        "scheduled" => "Haftalık Otomatik",
+        "manual" => "Anlık Nokta",
+        _ => "Geri Dönüş Noktası",
+    }
+}
+
+fn sanitize_reason_slug(slug: &str) -> &'static str {
+    match slug.trim().to_ascii_lowercase().as_str() {
+        "preupdate" => "preupdate",
+        "scheduled" => "scheduled",
+        "manual" => "manual",
+        _ => "checkpoint",
+    }
+}
+
+fn parse_restore_point_filename(fname: &str) -> Option<(u64, u64, String)> {
+    let stem = fname.strip_suffix(".anvilprofile.zip")?;
+    let rest = stem.strip_prefix("anvil-checkpoint-")?;
+    let mut parts = rest.splitn(3, '-');
+    let ts = parts.next()?.parse::<u64>().ok()?;
+    let seq = parts.next()?.parse::<u64>().ok()?;
+    let slug = parts.next().unwrap_or("checkpoint").to_string();
+    Some((ts, seq, slug))
+}
+
+/// Sistem `%LOCALAPPDATA%\AnvilForge\backups\` konumundaki geri dönüş noktalarını en yeniden eskiye listeler.
+pub fn list_restore_points() -> Vec<RestorePointEntry> {
+    list_restore_points_in(&ProfileRoots::system())
+}
+
+/// Belirli `roots` altındaki otomatik geri dönüş noktalarını listeler (test edilebilir).
+pub fn list_restore_points_in(roots: &ProfileRoots) -> Vec<RestorePointEntry> {
+    let dir = auto_backups_dir(roots);
+    let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
+        return Vec::new();
+    };
+    if is_symlink_or_reparse_point(&dir_meta) || !dir_meta.is_dir() {
+        return Vec::new();
+    }
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut scored: Vec<(u64, u64, RestorePointEntry)> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+            continue;
+        }
+        let Some(fname) = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(ToString::to_string)
+        else {
+            continue;
+        };
+        if !fname.ends_with(".anvilprofile.zip") {
+            continue;
+        }
+        let (ts, seq, slug) = parse_restore_point_filename(&fname).unwrap_or_else(|| {
+            let m_ts = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (m_ts, 0, "checkpoint".to_string())
+        });
+        let label = reason_label_for_slug(&slug).to_string();
+        scored.push((
+            ts,
+            seq,
+            RestorePointEntry {
+                path,
+                file_name: fname,
+                reason_slug: slug,
+                reason_label_tr: label,
+                created_unix: ts,
+                size_bytes: meta.len(),
+            },
+        ));
+    }
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.file_name.cmp(&a.2.file_name))
+    });
+    scored.into_iter().map(|(_, _, e)| e).collect()
+}
+
+/// Sistem kökleri için yeni bir geri dönüş noktası oluşturur ve en fazla `MAX_AUTO_RESTORE_POINTS` (3) adet tutar.
+pub fn create_auto_restore_point(reason_slug: &str) -> Result<RestorePointEntry, String> {
+    create_auto_restore_point_in(&ProfileRoots::system(), reason_slug)
+}
+
+/// Test edilebilir geri dönüş noktası oluşturucu + otomatik budama (`<= MAX_AUTO_RESTORE_POINTS`).
+pub fn create_auto_restore_point_in(
+    roots: &ProfileRoots,
+    reason_slug: &str,
+) -> Result<RestorePointEntry, String> {
+    let clean_slug = sanitize_reason_slug(reason_slug);
+    let forge_root = roots.local_app_data.join("AnvilForge");
+    verify_no_symlink_or_junction_under_root(&forge_root, Path::new("backups"))?;
+    let backups_dir = auto_backups_dir(roots);
+    fs::create_dir_all(&backups_dir)
+        .map_err(|e| format!("Yedekleme klasörü oluşturulamadı: {}", e))?;
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = format!("anvil-checkpoint-{}-{}-{}.anvilprofile.zip", now_unix, seq, clean_slug);
+    let archive_path = backups_dir.join(&fname);
+
+    export_profile_zip_from(&archive_path, roots)?;
+    let size_bytes = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
+    prune_restore_points_in(roots, MAX_AUTO_RESTORE_POINTS);
+
+    Ok(RestorePointEntry {
+        path: archive_path,
+        file_name: fname,
+        reason_slug: clean_slug.to_string(),
+        reason_label_tr: reason_label_for_slug(clean_slug).to_string(),
+        created_unix: now_unix,
+        size_bytes,
+    })
+}
+
+pub fn prune_restore_points_in(roots: &ProfileRoots, keep: usize) -> usize {
+    let entries = list_restore_points_in(roots);
+    let mut removed = 0usize;
+    for old in entries.into_iter().skip(keep) {
+        if let Ok(meta) = fs::symlink_metadata(&old.path) {
+            if !is_symlink_or_reparse_point(&meta)
+                && meta.is_file()
+                && fs::remove_file(&old.path).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Son otomatik yedekten bu yana `interval_secs` geçtiyse zamanlanmış geri dönüş noktası oluşturur.
+pub fn maybe_create_scheduled_restore_point(
+    roots: &ProfileRoots,
+    last_backup_unix: u64,
+    now_unix: u64,
+    interval_secs: u64,
+) -> Option<Result<RestorePointEntry, String>> {
+    if now_unix.saturating_sub(last_backup_unix) < interval_secs {
+        return None;
+    }
+    Some(create_auto_restore_point_in(roots, "scheduled"))
 }

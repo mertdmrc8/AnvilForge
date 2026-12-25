@@ -23,6 +23,7 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
 const MIN_INSTALLER_BYTES: u64 = 100_000;
+const MAX_RELEASE_NOTES_BYTES: u64 = 256 * 1024;
 const STALE_INSTALLER_AGE: Duration = Duration::from_secs(600);
 const ALLOWED_INSTALLER_HOSTS: &[&str] = &[
     "github.com",
@@ -37,9 +38,12 @@ fn parse_https_host_and_path(url: &str) -> Result<(String, String), String> {
     if trimmed.is_empty()
         || trimmed
             .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
     {
-        return Err("Geçersiz güncelleme bağlantısı: boşluk veya kontrol karakteri içeremez.".to_string());
+        return Err(
+            "Geçersiz güncelleme bağlantısı: boşluk, ters eğik çizgi veya kontrol karakteri içeremez."
+                .to_string(),
+        );
     }
     let Some(rest) = trimmed
         .strip_prefix("https://")
@@ -62,6 +66,15 @@ fn parse_https_host_and_path(url: &str) -> Result<(String, String), String> {
     let host = authority.to_ascii_lowercase();
     if host.ends_with('.') || host.starts_with('.') {
         return Err("Güvenlik ihlali: geçersiz alan adı biçimi.".to_string());
+    }
+    // Yol geçişi (path traversal) ve yüzde-kodlu ayırıcı/nokta kaçışlarını engelle
+    let pure_path = path_part.split(['?', '#']).next().unwrap_or("");
+    let pure_lower = pure_path.to_ascii_lowercase();
+    if pure_lower.contains("%2e") || pure_lower.contains("%2f") || pure_lower.contains("%5c") {
+        return Err("Güvenlik ihlali: güncelleme yolunda kodlanmış yol geçişi reddedildi.".to_string());
+    }
+    if pure_path.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err("Güvenlik ihlali: güncelleme yolunda '..' veya '.' geçişi reddedildi.".to_string());
     }
     Ok((host, path_part.to_string()))
 }
@@ -107,6 +120,321 @@ pub(crate) fn validate_installer_download_url(url: &str) -> Result<String, Strin
         }
     }
     Ok(url.trim().to_string())
+}
+
+/// GitHub Releases JSON API URL'sini HTTPS + `api.github.com/repos/mertdmrc8/...` beyaz listesine göre doğrular.
+pub(crate) fn validate_github_api_release_url(url: &str) -> Result<String, String> {
+    let (host, path) = parse_https_host_and_path(url)?;
+    if host != "api.github.com" {
+        return Err(format!(
+            "Güvenlik ihlali: izin verilmeyen API sunucusu reddedildi ('{}').",
+            host
+        ));
+    }
+    let expected_prefix = format!("/repos/{}/", GITHUB_OWNER);
+    if !path
+        .get(..expected_prefix.len())
+        .map(|p| p.eq_ignore_ascii_case(&expected_prefix))
+        .unwrap_or(false)
+    {
+        return Err("Güvenlik ihlali: API yolu beklenen GitHub deposuna ait değil.".to_string());
+    }
+    Ok(url.trim().to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReleaseNoteBlock {
+    Heading { level: u8, text: String },
+    Bullet(String),
+    Paragraph(String),
+    Divider,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseNotesData {
+    pub target: UpdateTarget,
+    pub tag_name: String,
+    pub latest_version: String,
+    pub published_at: Option<String>,
+    pub body_markdown: String,
+    pub html_url: String,
+    pub is_offline_fallback: bool,
+}
+
+/// GitHub Releases Markdown gövdesini uygulama içi yan çekmece için güvenli bloklara ayrıştırır.
+pub fn parse_release_notes_markdown(md: &str) -> Vec<ReleaseNoteBlock> {
+    let mut blocks = Vec::new();
+    for raw_line in md.lines().take(220) {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "---" || line == "***" || line == "___" {
+            blocks.push(ReleaseNoteBlock::Divider);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("### ") {
+            let clean = strip_inline_md_markers(rest);
+            if !clean.is_empty() {
+                blocks.push(ReleaseNoteBlock::Heading {
+                    level: 3,
+                    text: clean,
+                });
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("## ") {
+            let clean = strip_inline_md_markers(rest);
+            if !clean.is_empty() {
+                blocks.push(ReleaseNoteBlock::Heading {
+                    level: 2,
+                    text: clean,
+                });
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("# ") {
+            let clean = strip_inline_md_markers(rest);
+            if !clean.is_empty() {
+                blocks.push(ReleaseNoteBlock::Heading {
+                    level: 1,
+                    text: clean,
+                });
+            }
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("• "))
+        {
+            let clean = strip_inline_md_markers(rest);
+            if !clean.is_empty() {
+                blocks.push(ReleaseNoteBlock::Bullet(clean));
+            }
+            continue;
+        }
+        let clean = strip_inline_md_markers(line);
+        if !clean.is_empty() {
+            blocks.push(ReleaseNoteBlock::Paragraph(clean));
+        }
+    }
+    blocks
+}
+
+fn strip_inline_md_markers(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' if chars.peek() == Some(&'*') => {
+                chars.next();
+            }
+            '`' => {}
+            _ => out.push(ch),
+        }
+    }
+    out.trim().to_string()
+}
+
+pub fn build_offline_release_notes(
+    target: UpdateTarget,
+    fallback_version: Option<&str>,
+    fallback_html_url: Option<&str>,
+    reason: &str,
+) -> ReleaseNotesData {
+    let repo = target.repo_name().unwrap_or(FORGE_REPO);
+    let default_url = format!("https://github.com/{}/{}/releases", GITHUB_OWNER, repo);
+    let safe_url = fallback_html_url
+        .and_then(|u| validate_release_page_url(u).ok())
+        .unwrap_or(default_url);
+    let ver = fallback_version
+        .map(|v| v.trim().trim_start_matches('v').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            if target == UpdateTarget::Forge {
+                CURRENT_VERSION.to_string()
+            } else {
+                "Bilinmiyor".to_string()
+            }
+        });
+    let tag_name = if ver == "Bilinmiyor" {
+        "Son Sürüm".to_string()
+    } else {
+        format!("v{}", ver)
+    };
+    let body = format!(
+        "## Çevrimdışı Sürüm Özeti\n\n\
+         - GitHub Releases değişiklik günlüğü şu anda indirilemedi ({}).\n\
+         - Bilinen son sürüm: {}\n\
+         - İnternet bağlantınız hazır olduğunda 'Yenile' düğmesiyle yeniden deneyebilir veya sürüm sayfasını tarayıcıda açabilirsiniz.",
+        reason, tag_name
+    );
+    ReleaseNotesData {
+        target,
+        tag_name,
+        latest_version: ver,
+        published_at: None,
+        body_markdown: body,
+        html_url: safe_url,
+        is_offline_fallback: true,
+    }
+}
+
+/// GitHub Releases JSON API'sinden sürüm notlarını güvenli HTTPS + boyut sınırıyla çeker;
+/// çevrimdışı veya oran sınırı durumunda temiz bir çevrimdışı yedek döndürür.
+pub fn fetch_release_notes(
+    target: UpdateTarget,
+    fallback_version: Option<&str>,
+    fallback_html_url: Option<&str>,
+) -> ReleaseNotesData {
+    let Some(repo) = target.repo_name() else {
+        return build_offline_release_notes(
+            target,
+            fallback_version,
+            fallback_html_url,
+            "depo tanımlı değil",
+        );
+    };
+    let api_url = format!(
+        "https://api.github.com/repos/{}/{}/releases/latest",
+        GITHUB_OWNER, repo
+    );
+    let Ok(clean_api) = validate_github_api_release_url(&api_url) else {
+        return build_offline_release_notes(
+            target,
+            fallback_version,
+            fallback_html_url,
+            "güvenlik doğrulaması",
+        );
+    };
+    let Ok(agent) = build_https_agent() else {
+        return build_offline_release_notes(
+            target,
+            fallback_version,
+            fallback_html_url,
+            "TLS başlatılamadı",
+        );
+    };
+    let ua = format!("AnvilForge/{}", CURRENT_VERSION);
+    let resp = match agent
+        .get(&clean_api)
+        .set("User-Agent", &ua)
+        .set("Accept", "application/vnd.github+json")
+        .call()
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, _)) => {
+            return build_offline_release_notes(
+                target,
+                fallback_version,
+                fallback_html_url,
+                &format!("HTTP {}", code),
+            );
+        }
+        Err(_) => {
+            return build_offline_release_notes(
+                target,
+                fallback_version,
+                fallback_html_url,
+                "ağ bağlantısı yok",
+            );
+        }
+    };
+    if resp.status() != 200 || validate_github_api_release_url(resp.get_url()).is_err() {
+        return build_offline_release_notes(
+            target,
+            fallback_version,
+            fallback_html_url,
+            "beklenmeyen yanıt",
+        );
+    }
+    let mut raw = Vec::new();
+    if resp
+        .into_reader()
+        .take(MAX_RELEASE_NOTES_BYTES)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        return build_offline_release_notes(
+            target,
+            fallback_version,
+            fallback_html_url,
+            "okuma hatası",
+        );
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return build_offline_release_notes(
+            target,
+            fallback_version,
+            fallback_html_url,
+            "JSON ayrıştırılamadı",
+        );
+    };
+
+    let tag_name = val
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            fallback_version
+                .map(|v| format!("v{}", v.trim().trim_start_matches('v')))
+                .unwrap_or_else(|| "Son Sürüm".to_string())
+        });
+    let latest_version = tag_name.trim_start_matches('v').to_string();
+    let published_at = val
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .map(crate::bridge::format_bridge_timestamp)
+        .filter(|s| !s.is_empty());
+    let body_markdown = val
+        .get("body")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "Bu sürüm için ek değişiklik notu paylaşılmamış.".to_string());
+    let default_html = format!(
+        "https://github.com/{}/{}/releases/tag/{}",
+        GITHUB_OWNER, repo, tag_name
+    );
+    let html_url = val
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .and_then(|u| validate_release_page_url(u).ok())
+        .or_else(|| fallback_html_url.and_then(|u| validate_release_page_url(u).ok()))
+        .unwrap_or(default_html);
+
+    ReleaseNotesData {
+        target,
+        tag_name,
+        latest_version,
+        published_at,
+        body_markdown,
+        html_url,
+        is_offline_fallback: false,
+    }
+}
+
+pub fn fetch_release_notes_async(
+    generation: u64,
+    target: UpdateTarget,
+    fallback_version: Option<String>,
+    fallback_html_url: Option<String>,
+    tx: Sender<ForgeBgEvent>,
+    ctx: egui::Context,
+) {
+    std::thread::spawn(move || {
+        let notes = fetch_release_notes(
+            target,
+            fallback_version.as_deref(),
+            fallback_html_url.as_deref(),
+        );
+        let _ = tx.send(ForgeBgEvent::ReleaseNotesLoaded { generation, notes });
+        ctx.request_repaint();
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -273,6 +601,10 @@ pub enum ForgeBgEvent {
         error_count: usize,
         has_self_update: bool,
     },
+    ReleaseNotesLoaded {
+        generation: u64,
+        notes: ReleaseNotesData,
+    },
 }
 
 fn build_https_agent() -> Result<ureq::Agent, String> {
@@ -296,7 +628,27 @@ pub fn cleanup_old_binary() {
     cleanup_stale_installers_in(&dl_dir, STALE_INSTALLER_AGE);
 }
 
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn cleanup_stale_installers_in(dir: &Path, max_age: Duration) -> usize {
+    if let Ok(dir_meta) = std::fs::symlink_metadata(dir) {
+        if is_symlink_or_reparse_point(&dir_meta) {
+            return 0;
+        }
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
     };
@@ -307,7 +659,7 @@ pub(crate) fn cleanup_stale_installers_in(dir: &Path, max_age: Duration) -> usiz
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
             continue;
         }
         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {

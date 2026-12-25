@@ -7,14 +7,46 @@ use std::path::PathBuf;
 use crate::catalog::AppId;
 use crate::updater::{RepoRelease, UpdateTarget};
 
+pub const MAX_TRAY_PINNED_FILES: usize = 3;
+pub const CMD_PINNED_BASE: usize = 1020;
+
 #[cfg_attr(test, allow(dead_code))]
 #[derive(Clone, Debug, Default)]
 pub struct TrayRuntimeState {
     pub exe_paths: HashMap<AppId, PathBuf>,
     pub installed_versions: HashMap<AppId, Option<String>>,
+    pub pinned_files: Vec<(PathBuf, AppId)>,
     pub tray_enabled: bool,
     pub hidden_in_tray: bool,
     pub auto_check_updates: bool,
+}
+
+/// Sistem tepsisi sağ tık menüsü için en üstteki 3 sabitlenen dosyayı güvenli UTF-8 etiketlerle hazırlar.
+pub fn build_tray_pinned_menu_items(
+    pinned: &[(PathBuf, AppId)],
+) -> Vec<(usize, String, PathBuf, AppId)> {
+    pinned
+        .iter()
+        .take(MAX_TRAY_PINNED_FILES)
+        .enumerate()
+        .map(|(idx, (path, app))| {
+            let raw_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Dosya");
+            let clean_name = if raw_name.chars().count() > 32 {
+                let cut: String = raw_name.chars().take(31).collect();
+                format!("{}…", cut)
+            } else {
+                raw_name.to_string()
+            };
+            // Win32 menü kısayol çakışmasını önlemek için `&` karakterini kaçır
+            let escaped_name = clean_name.replace('&', "&&");
+            let label = format!("{} ({})", escaped_name, app.name());
+            (CMD_PINNED_BASE + idx, label, path.clone(), *app)
+        })
+        .collect()
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -33,7 +65,10 @@ pub enum TrayCommand {
 
 #[cfg(all(windows, not(test)))]
 mod imp {
-    use super::{TrayCommand, TrayRuntimeState};
+    use super::{
+        build_tray_pinned_menu_items, TrayCommand, TrayRuntimeState, CMD_PINNED_BASE,
+        MAX_TRAY_PINNED_FILES,
+    };
     use crate::catalog::{is_newer_version, launch_app, AppId};
     use crate::updater::{fetch_latest_release, RepoRelease, UpdateTarget, CURRENT_VERSION};
     use std::ffi::{c_void, OsStr};
@@ -90,6 +125,7 @@ mod imp {
     const TPM_BOTTOMALIGN: u32 = 0x0020;
 
     const SW_HIDE: i32 = 0;
+    const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
     const GW_OWNER: u32 = 4;
 
@@ -100,6 +136,7 @@ mod imp {
     const CMD_SHOW: usize = 1001;
     const CMD_GRID: usize = 1002;
     const CMD_WRITE: usize = 1003;
+    const CMD_PRESS: usize = 1006;
     const CMD_CHECK: usize = 1004;
     const CMD_QUIT: usize = 1005;
 
@@ -292,6 +329,7 @@ mod imp {
         fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn IsWindow(hwnd: Hwnd) -> i32;
         fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn IsIconic(hwnd: Hwnd) -> i32;
         fn RegisterWindowMessageW(lp_string: *const u16) -> u32;
         fn SetTimer(hwnd: Hwnd, n_id_event: usize, u_elapse: u32, lp_timer_func: usize) -> usize;
         fn KillTimer(hwnd: Hwnd, u_id_event: usize) -> i32;
@@ -527,7 +565,11 @@ mod imp {
         let h = find_main_window();
         if h != 0 {
             unsafe {
-                ShowWindow(h, SW_RESTORE);
+                if IsIconic(h) != 0 {
+                    ShowWindow(h, SW_RESTORE);
+                } else {
+                    ShowWindow(h, SW_SHOW);
+                }
                 SetForegroundWindow(h);
             }
         }
@@ -579,16 +621,23 @@ mod imp {
         Shell_NotifyIconW(NIM_ADD, &mut nid);
     }
 
-    fn launch_app_from_tray(sh: Arc<TrayShared>, app: AppId) {
+    fn launch_app_from_tray(sh: Arc<TrayShared>, app: AppId, file_arg: Option<std::path::PathBuf>) {
         std::thread::spawn(move || {
             let exe_opt = sh
                 .runtime
                 .lock()
                 .ok()
                 .and_then(|rt| rt.exe_paths.get(&app).cloned());
-            let result = match exe_opt {
-                Some(exe) => launch_app(&exe, None),
-                None => Err(format!(
+            let result = match (exe_opt, file_arg) {
+                (Some(exe), Some(file)) => {
+                    if !file.is_file() {
+                        Err(format!("Dosya bulunamadı: {}", file.display()))
+                    } else {
+                        launch_app(&exe, Some(&file))
+                    }
+                }
+                (Some(exe), None) => launch_app(&exe, None),
+                (None, _) => Err(format!(
                     "{} kurulu değil — Uygulamalar sekmesinden tek tıkla kurabilirsiniz.",
                     app.name()
                 )),
@@ -721,12 +770,33 @@ mod imp {
                         let s_show = to_wide("Anvil Forge'u Göster");
                         let s_grid = to_wide("+ Yeni Tablo (AnvilGrid)");
                         let s_write = to_wide("+ Yeni Belge (AnvilWrite)");
+                        let s_press = to_wide("+ PDF Düzenle (AnvilPress)");
                         let s_chk = to_wide("Güncellemeleri Denetle");
                         let s_quit = to_wide("Çıkış");
                         AppendMenuW(hmenu, MF_STRING, CMD_SHOW, s_show.as_ptr());
                         AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
                         AppendMenuW(hmenu, MF_STRING, CMD_GRID, s_grid.as_ptr());
                         AppendMenuW(hmenu, MF_STRING, CMD_WRITE, s_write.as_ptr());
+                        AppendMenuW(hmenu, MF_STRING, CMD_PRESS, s_press.as_ptr());
+
+                        let pinned_snapshot = SHARED
+                            .lock()
+                            .ok()
+                            .and_then(|g| {
+                                g.as_ref()
+                                    .and_then(|sh| sh.runtime.lock().ok().map(|rt| rt.pinned_files.clone()))
+                            })
+                            .unwrap_or_default();
+                        let pinned_items = build_tray_pinned_menu_items(&pinned_snapshot);
+                        if !pinned_items.is_empty() {
+                            AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+                            for (cmd_id, label, _, _) in &pinned_items {
+                                let wl = to_wide(label);
+                                AppendMenuW(hmenu, MF_STRING, *cmd_id, wl.as_ptr());
+                            }
+                        }
+
+                        AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
                         AppendMenuW(hmenu, MF_STRING, CMD_CHECK, s_chk.as_ptr());
                         AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
                         AppendMenuW(hmenu, MF_STRING, CMD_QUIT, s_quit.as_ptr());
@@ -762,12 +832,32 @@ mod imp {
                     }
                     CMD_GRID => {
                         if let Some(sh) = shared_opt {
-                            launch_app_from_tray(sh, AppId::AnvilGrid);
+                            launch_app_from_tray(sh, AppId::AnvilGrid, None);
                         }
                     }
                     CMD_WRITE => {
                         if let Some(sh) = shared_opt {
-                            launch_app_from_tray(sh, AppId::AnvilWrite);
+                            launch_app_from_tray(sh, AppId::AnvilWrite, None);
+                        }
+                    }
+                    CMD_PRESS => {
+                        if let Some(sh) = shared_opt {
+                            launch_app_from_tray(sh, AppId::AnvilPress, None);
+                        }
+                    }
+                    id if (CMD_PINNED_BASE..CMD_PINNED_BASE + MAX_TRAY_PINNED_FILES)
+                        .contains(&id) =>
+                    {
+                        if let Some(sh) = shared_opt {
+                            let idx = id - CMD_PINNED_BASE;
+                            let target = sh
+                                .runtime
+                                .lock()
+                                .ok()
+                                .and_then(|rt| rt.pinned_files.get(idx).cloned());
+                            if let Some((path, app)) = target {
+                                launch_app_from_tray(sh, app, Some(path));
+                            }
                         }
                     }
                     CMD_CHECK => {

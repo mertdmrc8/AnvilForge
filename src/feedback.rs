@@ -305,6 +305,7 @@ fn read_windows_version_from_registry() -> Option<String> {
         ) != 0
             || vt != REG_SZ
             || cb < 2
+            || cb > 65_536
         {
             return None;
         }
@@ -320,6 +321,7 @@ fn read_windows_version_from_registry() -> Option<String> {
         {
             return None;
         }
+        buf.truncate((cb as usize) / 2);
         while buf.last() == Some(&0) {
             buf.pop();
         }

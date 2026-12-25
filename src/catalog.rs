@@ -799,7 +799,11 @@ fn read_inno_registry_info(id: AppId) -> Option<(PathBuf, Option<String>)> {
             std::ptr::null_mut(),
             &mut cb_data,
         );
-        if rc != 0 || (val_type != REG_SZ && val_type != REG_EXPAND_SZ) || cb_data < 2 {
+        if rc != 0
+            || (val_type != REG_SZ && val_type != REG_EXPAND_SZ)
+            || cb_data < 2
+            || cb_data > 65_536
+        {
             return None;
         }
         let mut buf = vec![0u16; (cb_data as usize + 1) / 2];
@@ -814,6 +818,7 @@ fn read_inno_registry_info(id: AppId) -> Option<(PathBuf, Option<String>)> {
         if rc2 != 0 {
             return None;
         }
+        buf.truncate((cb_data as usize) / 2);
         while buf.last() == Some(&0) {
             buf.pop();
         }

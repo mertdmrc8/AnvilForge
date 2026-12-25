@@ -99,7 +99,9 @@ mod imp {
             fu_load: u32,
         ) -> Hicon;
         fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult;
+        fn GetWindowLongPtrW(hwnd: Hwnd, n_index: i32) -> isize;
         fn SetWindowLongPtrW(hwnd: Hwnd, n_index: i32, dw_new_long: isize) -> isize;
+        fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult;
         fn CallWindowProcW(
             lp_prev_wnd_func: WndProc,
             hwnd: Hwnd,
@@ -163,7 +165,7 @@ mod imp {
             let prev: WndProc = std::mem::transmute(orig);
             CallWindowProcW(prev, hwnd, msg, wparam, lparam)
         } else {
-            0
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
     }
 
@@ -189,8 +191,12 @@ mod imp {
                 std::ptr::null_mut(),
             );
             DragAcceptFiles(hwnd, 1);
+            let current_proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+            if current_proc != 0 && current_proc != (drop_subclass_proc as *const () as isize) {
+                ORIG_WNDPROC.store(current_proc, Ordering::Release);
+            }
             let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, drop_subclass_proc as *const () as isize);
-            if prev != 0 {
+            if prev != 0 && prev != (drop_subclass_proc as *const () as isize) {
                 ORIG_WNDPROC.store(prev, Ordering::Release);
             }
         }

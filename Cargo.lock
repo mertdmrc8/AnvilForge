@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "anvilforge"
-version = "1.9.1"
+version = "1.10.0"
 dependencies = [
  "eframe",
  "egui",

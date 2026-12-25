@@ -15,6 +15,8 @@ use crate::theme::ThemeMode;
 
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(1);
 
+pub const MAX_RECENT_PALETTE_COMMANDS: usize = 5;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ForgeSettings {
@@ -25,11 +27,21 @@ pub struct ForgeSettings {
     pub minimize_on_launch: bool,
     pub start_with_windows: bool,
     pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub auto_backup_before_update: bool,
+    #[serde(default)]
+    pub last_auto_backup_unix: u64,
+    #[serde(default)]
+    pub recent_palette_commands: Vec<String>,
     pub pinned_files: Vec<String>,
     #[serde(default)]
     pub pinned_folders: Vec<PathBuf>,
     pub hidden_recent_files: Vec<String>,
     pub custom_app_paths: HashMap<AppId, PathBuf>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for ForgeSettings {
@@ -42,6 +54,9 @@ impl Default for ForgeSettings {
             minimize_on_launch: false,
             start_with_windows: false,
             minimize_to_tray: false,
+            auto_backup_before_update: true,
+            last_auto_backup_unix: 0,
+            recent_palette_commands: Vec::new(),
             pinned_files: Vec::new(),
             pinned_folders: Vec::new(),
             hidden_recent_files: Vec::new(),
@@ -334,6 +349,18 @@ impl ForgeSettings {
         } else {
             false
         }
+    }
+
+    pub fn record_recent_palette_command(&mut self, key: String) {
+        let clean = key.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        self.recent_palette_commands.retain(|k| k != &clean);
+        self.recent_palette_commands.insert(0, clean);
+        self.recent_palette_commands
+            .truncate(MAX_RECENT_PALETTE_COMMANDS);
+        self.save();
     }
 }
 
